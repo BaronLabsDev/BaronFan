@@ -1,0 +1,5 @@
+build/
+release/
+archiv/
+*.tmp
+*.user
