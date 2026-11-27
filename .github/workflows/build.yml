@@ -1,0 +1,29 @@
+# Baut BaronFan bei jedem Push und stellt das ZIP als Build-Artefakt bereit (Releases werden von Hand erstellt).
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Kompilieren und packen
+        shell: powershell
+        run: |
+          $version = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.Substring(1) } else { '1.1' }
+          .\Build.ps1 -Package -Version $version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BaronFan-win-x64
+          path: release/*.zip
