@@ -80,6 +80,7 @@ all in one small app without bloat.
 | Device | Fans | Lighting | GPU fan | Monitor |
 |---|---|---|---|---|
 | Acer Predator Orion 3000 **PO3-655** | ✅ verified | ✅ | 🧪 | ✅ |
+| Acer Predator Orion 3000 **PO3-630** | ✅ reported by users | ✅ | 🧪 | ✅ |
 | Other Acer Predator Orion (Orion 3000 PO3, Orion 5000 PO5, Orion 7000 PO7, Orion X POX) | 🧪 opt-in | ✅ | 🧪 | ✅ |
 | Other PCs | – | – | 🧪 | GPU only |
 

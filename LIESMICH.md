@@ -80,6 +80,7 @@ alles in einer kleinen App ohne Ballast.
 | Gerät | Lüfter | Beleuchtung | GPU-Lüfter | Monitor |
 |---|---|---|---|---|
 | Acer Predator Orion 3000 **PO3-655** | ✅ geprüft | ✅ | 🧪 | ✅ |
+| Acer Predator Orion 3000 **PO3-630** | ✅ von Nutzern gemeldet | ✅ | 🧪 | ✅ |
 | andere Acer Predator Orion (Orion 3000 PO3, Orion 5000 PO5, Orion 7000 PO7, Orion X POX) | 🧪 per Opt-in | ✅ | 🧪 | ✅ |
 | andere PCs | – | – | 🧪 | nur GPU |
 
