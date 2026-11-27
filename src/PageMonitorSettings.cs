@@ -354,7 +354,8 @@ namespace BaronFan
             grid.SetColumnSpan(c, 2);
             ModelInfo m = Core.Model;
             string state = m.FanControlVerified
-                ? (ModelInfo.IsBuiltInVerified(m.Model) ? L.T("compat.state.verified") : L.T("compat.state.byTest"))
+                ? (ModelInfo.IsBuiltInVerified(m.Model) ? L.T("compat.state.verified")
+                   : ModelInfo.IsReported(m.Model) ? L.T("compat.state.reported") : L.T("compat.state.byTest"))
                 : (Core.Fans.HardwareReady ? L.T("compat.state.experimental") : L.T("compat.state.locked"));
             _compatStatus = Theme.Label(m.ShortName + ": " + state, Theme.Body, m.FanControlVerified ? Theme.Ok : Theme.Text);
             _compatStatus.Location = new Point(Theme.S(16), Theme.S(40));
@@ -475,6 +476,9 @@ namespace BaronFan
                 Core.Settings.CpuFanMaxRpm = on ? AppSettings.CpuFanMaxRpmAftermarket : AppSettings.CpuFanMaxRpmStock;
                 _sync = true; cpuRpm.Value = Core.Settings.CpuFanMaxRpm; _sync = false;
                 Core.ApplyLimits();
+                // Unveränderte Standardprofile auf die Kurven für diesen Kühler setzen (eigene Profile bleiben)
+                Core.SyncDefaultProfilesForCooler();
+                Shell.FansPage.ReloadWorking();
                 Shell.ScheduleSave();
                 Shell.ShowStatus(L.F(on ? "set.limits.aftermarket.on" : "set.limits.aftermarket.off", Core.Settings.CpuFanMaxRpm), Theme.Ok);
             };

@@ -65,7 +65,8 @@ namespace BaronFan
             ModelInfo m = core.Model;
             Add(r, L.T("scan.device"), L.F("scan.deviceValue", (m.Manufacturer + " " + m.Model).Trim(), m.Board, m.Bios));
             Add(r, L.T("scan.family"), m.Family == ModelFamily.Unknown ? L.T("common.unknown") : m.Family.ToString());
-            Add(r, L.T("scan.fanControl"), m.FanControlVerified ? (ModelInfo.IsBuiltInVerified(m.Model) ? L.T("scan.fanControl.verified") : L.T("scan.fanControl.byTest")) : L.T("scan.fanControl.locked"));
+            Add(r, L.T("scan.fanControl"), m.FanControlVerified ? (ModelInfo.IsBuiltInVerified(m.Model) ? L.T("scan.fanControl.verified")
+                : ModelInfo.IsReported(m.Model) ? L.T("scan.fanControl.reported") : L.T("scan.fanControl.byTest")) : L.T("scan.fanControl.locked"));
 
             // Acer-Firmware (Sensoren + Licht)
             if (core.Wmi != null && core.Wmi.Available)
@@ -321,6 +322,22 @@ namespace BaronFan
             if (text.Length > 3500) text = text.Substring(0, 3500) + "\n…"; // URL-Länge begrenzen (Browser/GitHub)
             return AppInfo.IssuesUrl + "/new?labels=" + Uri.EscapeDataString("device-report") +
                    "&title=" + Uri.EscapeDataString(Privacy.Scrub(title)) + "&body=" + Uri.EscapeDataString(text);
+        }
+
+        /// <summary>
+        /// Gemeldetes Modell (ModelInfo.ReportedFanModels): beim ersten Start einmalig wie nach einem Lüftertest
+        /// eintragen – damit gilt dieselbe vorsichtige 70-%-Höchstgrenze (in den Einstellungen änderbar).
+        /// </summary>
+        public static void RegisterReported(AppCore core)
+        {
+            ModelInfo m = core.Model;
+            if (!ModelInfo.IsReported(m.Model)) return;
+            foreach (CompatEntry e in core.Settings.CompatibleModels)
+                if (string.Equals(e.Model, m.Model, StringComparison.OrdinalIgnoreCase)) return;
+            CompatScanResult known = new CompatScanResult();
+            known.Responding = 3;
+            Register(core, known);
+            Log.Info("Gemeldetes Modell " + m.Model + ": Lüftersteuerung ohne eigenen Test freigeschaltet (Höchstgrenze " + UnknownModelMaxPercent + " %).");
         }
 
         /// <summary>Speichert das Modell als freigeschaltet.</summary>

@@ -979,6 +979,8 @@ namespace BaronFan
             _dir = dir;
             // Jeder Schritt: erst vorbereiten (Seite wählen, Zustand setzen), beim nächsten Takt aufnehmen
             Add("1_luefter", delegate { _form.SelectPage(0); });
+            Add("1b_luefter_erweitert", delegate { _form.FansPage.PreviewAdvanced(true); });
+            Add("1c_luefter_zu", delegate { _form.FansPage.PreviewAdvanced(false); });
             Add("2_gpu_aus", delegate { _form.SelectPage(1); _form.GpuPage.PreviewMode(FanMode.Auto, false); });
             Add("2a_gpu_auto", delegate { _form.GpuPage.PreviewMode(FanMode.Auto, true); });
             Add("2b_gpu_fest", delegate { _form.GpuPage.PreviewMode(FanMode.Manual, true); });

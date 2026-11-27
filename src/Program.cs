@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Reflection;
 using System.Threading;
@@ -10,9 +10,9 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("BaronLabs")]
 [assembly: AssemblyProduct("BaronFan")]
 [assembly: AssemblyCopyright("© 2026 BaronLabs · GPL-3.0")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
-[assembly: AssemblyInformationalVersion("1.1")]
+[assembly: AssemblyVersion("1.1.1.0")]
+[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyInformationalVersion("1.1.1")]
 
 namespace BaronFan
 {
@@ -98,8 +98,9 @@ namespace BaronFan
 
             Settings = AppSettings.Load();
             ModelInfo.SetLocallyVerified(Settings.CompatibleModels);
+            if (opts.RenderDir == null) CompatScanner.RegisterReported(this); // gemeldete Modelle (z. B. PO3-630): 70-%-Grenze setzen
             FanProfiles = new FanProfileStore(AppPaths.FanProfilesDir);
-            FanProfiles.EnsureDefaults();
+            FanProfiles.EnsureDefaults(Settings.CpuCoolerAftermarket);
             LightingProfiles = new LightingProfileStore(AppPaths.LightingProfilesDir);
             LightingProfiles.EnsureDefaults();
 
@@ -124,16 +125,9 @@ namespace BaronFan
             else Fans.Initialize(Model, Settings.AllowExperimentalFanControl);
             FanProfile working = Settings.WorkingFanProfile;
             if (working == null) working = FanProfiles.Get(Settings.ActiveFanProfile);
-            if (working == null) working = FanProfile.Defaults()[0];
+            if (working == null) working = FanProfile.Defaults(Settings.CpuCoolerAftermarket)[0];
             working.Normalize();
-            // Aktives Standardprofil noch mit den alten 1.0-Kurven (unverändert)? -> die neuen Kurven übernehmen
-            foreach (FanProfile old in FanProfile.LegacyDefaults())
-            {
-                if (!string.Equals(old.Name, Settings.ActiveFanProfile, StringComparison.CurrentCultureIgnoreCase) || !working.SameSettings(old)) continue;
-                FanProfile updated = FanProfiles.Get(old.Name);
-                if (updated != null) working = updated.Clone();
-                break;
-            }
+            working = UpdatedWorkingProfile(working);
             Settings.WorkingFanProfile = working;
             Fans.ApplyProfile(working);
             Fans.Start();
@@ -149,6 +143,29 @@ namespace BaronFan
             SystemEvents.SessionEnding += OnSessionEnding;
             _started = true;
             Log.Info("Dienste gestartet. Lüfter: " + (Fans.HardwareReady ? "bereit" : "nicht verfügbar (" + Fans.InitError + ")") + ", Licht: " + Wmi.Status);
+        }
+
+        /// <summary>Aktives Standardprofil noch unverändert mit veralteten Kurven (1.0 oder anderer CPU-Kühler)?
+        /// -> die aktuellen Kurven aus dem Profilordner übernehmen. Eigene/geänderte Profile bleiben, wie sie sind.</summary>
+        private FanProfile UpdatedWorkingProfile(FanProfile working)
+        {
+            if (!FanProfile.IsOutdatedDefault(working, Settings.ActiveFanProfile, Settings.CpuCoolerAftermarket)) return working;
+            FanProfile updated = FanProfiles.Get(Settings.ActiveFanProfile);
+            return updated != null ? updated.Clone() : working;
+        }
+
+        /// <summary>Nach dem Umschalten des CPU-Kühlers: unveränderte Standardprofile (und das aktive, falls unverändert)
+        /// auf die passenden Kurven setzen. Gibt true zurück, wenn sich das aktive Profil geändert hat.</summary>
+        public bool SyncDefaultProfilesForCooler()
+        {
+            FanProfiles.EnsureDefaults(Settings.CpuCoolerAftermarket);
+            FanProfile working = Settings.WorkingFanProfile;
+            if (working == null) return false;
+            FanProfile updated = UpdatedWorkingProfile(working);
+            if (ReferenceEquals(updated, working)) return false;
+            Settings.WorkingFanProfile = updated;
+            Fans.ApplyProfile(updated);
+            return true;
         }
 
         public void ApplyLimits()

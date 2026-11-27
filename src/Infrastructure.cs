@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -15,7 +15,7 @@ namespace BaronFan
     {
         public const string Title = "BaronFan";
         public const string Publisher = "BaronLabs";
-        public const string Version = "1.1";
+        public const string Version = "1.1.1";
         public static string Tagline { get { return L.T("app.tagline"); } }
 
         /// <summary>Projektseite (GitHub). Zentral hier ändern.</summary>
@@ -298,6 +298,35 @@ namespace BaronFan
             if (string.IsNullOrEmpty(url)) return;
             try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); }
             catch (Exception ex) { Log.Warn("Link konnte nicht geöffnet werden: " + ex.Message); }
+        }
+    }
+
+    /// <summary>
+    /// Entfernt die Internet-Markierung („Mark of the Web“, Datenstrom Zone.Identifier) einer Datei.
+    /// Wird das ZIP aus dem Browser mit dem Windows-Explorer entpackt, tragen alle Dateien diese Markierung, und
+    /// .NET 4.8 verweigert Assembly.LoadFrom dann mit 0x80131515 („Vorgang wird nicht unterstützt“) – so geschehen
+    /// beim ersten Bericht vom PO3-630. Der Inhalt der Datei bleibt unverändert (die Prüfsumme gilt weiter).
+    /// </summary>
+    public static class InternetMark
+    {
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        private static extern bool DeleteFileW(string path);
+
+        /// <summary>true, wenn eine Markierung entfernt wurde.</summary>
+        public static bool Remove(string path)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+                if (!DeleteFileW(path + ":Zone.Identifier")) return false; // Fehler 2 = keine Markierung vorhanden
+                Log.Info("Internet-Markierung entfernt: " + Path.GetFileName(path));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("Internet-Markierung von " + Path.GetFileName(path) + " nicht entfernbar: " + ex.Message);
+                return false;
+            }
         }
     }
 

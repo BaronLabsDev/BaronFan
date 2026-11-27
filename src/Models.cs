@@ -178,8 +178,36 @@ namespace BaronFan
         /// Ausgewogen: Alltag und Spielen, Gehäuse höchstens im „geht noch“-Bereich.
         /// Kühl: maximale Kühlung beim Spielen, CPU früh auf voll, Gehäuse bis in den lauten Bereich.
         /// Gehäuselüfter folgen dem Maximum aus CPU und GPU (die GPU heizt das Gehäuse auf).
+        /// Original-Kühler (aftermarket = false): Der kleinere Lüfter dreht bei gleichem Tastgrad viel schneller –
+        /// gemessen am PO3-630 (Bericht 27.11.2026): 15 % ≈ 775, 25 % ≈ 1030 U/min (BIOS im Leerlauf: 15 %).
+        /// Die Kurven starten deshalb bei 25 % (≈ 1000 U/min, noch im Bereich der Anlaufhilfe) statt bei 35–50 %
+        /// und erreichen bei hoher Temperatur dieselben Höchstwerte. Die Gehäuselüfter-Kurven sind in beiden Varianten gleich.
         /// </summary>
-        public static List<FanProfile> Defaults()
+        public static List<FanProfile> Defaults(bool aftermarket)
+        {
+            return aftermarket ? AftermarketDefaults() : StockDefaults();
+        }
+
+        private static List<FanProfile> StockDefaults()
+        {
+            List<FanProfile> list = AftermarketDefaults();
+            SetCpu(list[0], 25, new int[,] { { 40, 25 }, { 55, 30 }, { 65, 40 }, { 72, 60 }, { 78, 95 } });
+            SetCpu(list[1], 30, new int[,] { { 40, 28 }, { 55, 36 }, { 63, 50 }, { 70, 75 }, { 75, 100 } });
+            SetCpu(list[2], 45, new int[,] { { 35, 35 }, { 50, 45 }, { 60, 62 }, { 68, 88 }, { 72, 100 } });
+            return list;
+        }
+
+        private static void SetCpu(FanProfile p, int manual, int[,] curve)
+        {
+            FanConfig fc = p.Fans[0];
+            fc.ManualPercent = manual;
+            fc.Points.Clear();
+            for (int i = 0; i < curve.GetLength(0); i++) fc.Points.Add(new CurvePoint(curve[i, 0], curve[i, 1]));
+            p.Normalize();
+        }
+
+        /// <summary>Für nachgerüstete Tower-Kühler (am PO3-655 mit Peerless Assassin 120 Mini gemessen).</summary>
+        private static List<FanProfile> AftermarketDefaults()
         {
             TempSource[] src = new TempSource[] { TempSource.Cpu, TempSource.MaxCpuGpu, TempSource.MaxCpuGpu };
             List<FanProfile> list = new List<FanProfile>();
@@ -196,6 +224,18 @@ namespace BaronFan
                 { 35, 15 }, { 50, 22 }, { 60, 32 }, { 70, 45 }, { 76, 55 },
                 { 35, 15 }, { 50, 20 }, { 60, 30 }, { 70, 42 }, { 76, 52 } }, src));
             return list;
+        }
+
+        /// <summary>true, wenn p unverändert einem veralteten Standardprofil namens name entspricht
+        /// (Kurven von 1.0 oder Standard für den jeweils anderen CPU-Kühler).</summary>
+        public static bool IsOutdatedDefault(FanProfile p, string name, bool aftermarket)
+        {
+            if (p == null) return false;
+            List<FanProfile> outdated = LegacyDefaults();
+            outdated.AddRange(Defaults(!aftermarket));
+            foreach (FanProfile old in outdated)
+                if (string.Equals(old.Name, name, StringComparison.CurrentCultureIgnoreCase) && p.SameSettings(old)) return true;
+            return false;
         }
 
         /// <summary>Standardprofile von Version 1.0 – nur, um unveränderte alte Standardprofile beim Update zu erkennen.</summary>
@@ -630,25 +670,21 @@ namespace BaronFan
         public FanProfileStore(string dir) { _dir = dir; }
 
         /// <summary>
-        /// Legt fehlende Standardprofile an. Ein vorhandenes Standardprofil wird nur ersetzt, wenn es noch exakt dem
-        /// alten Standard (1.0) entspricht – vom Nutzer geänderte Profile und eigene Profile bleiben unangetastet.
+        /// Legt fehlende Standardprofile an. Ein vorhandenes Standardprofil wird nur ersetzt, wenn es noch exakt einem
+        /// veralteten Standard entspricht (1.0 oder die Variante für den anderen CPU-Kühler) – vom Nutzer geänderte
+        /// Profile und eigene Profile bleiben unangetastet.
         /// </summary>
-        public void EnsureDefaults()
+        public void EnsureDefaults(bool aftermarket)
         {
-            List<FanProfile> legacy = FanProfile.LegacyDefaults();
-            foreach (FanProfile p in FanProfile.Defaults())
+            foreach (FanProfile p in FanProfile.Defaults(aftermarket))
             {
                 string path = PathFor(p.Name);
                 if (!File.Exists(path)) { Json.Save(path, p); continue; }
                 FanProfile stored = Json.Load<FanProfile>(path);
                 if (stored == null) continue;
                 stored.Normalize();
-                foreach (FanProfile old in legacy)
-                {
-                    if (!string.Equals(old.Name, p.Name, StringComparison.CurrentCultureIgnoreCase) || !stored.SameSettings(old)) continue;
-                    if (Json.Save(path, p)) Log.Info("Standardprofil „" + p.Name + "“ auf die neuen Kurven aktualisiert (war unverändert).");
-                    break;
-                }
+                if (FanProfile.IsOutdatedDefault(stored, p.Name, aftermarket) && Json.Save(path, p))
+                    Log.Info("Standardprofil „" + p.Name + "“ auf die Kurven für den " + (aftermarket ? "nachgerüsteten" : "originalen") + " CPU-Kühler gesetzt (war unverändert).");
             }
         }
 
@@ -694,7 +730,7 @@ namespace BaronFan
 
         public bool IsDefault(string name)
         {
-            foreach (FanProfile p in FanProfile.Defaults()) if (string.Equals(p.Name, name, StringComparison.CurrentCultureIgnoreCase)) return true;
+            foreach (FanProfile p in FanProfile.Defaults(false)) if (string.Equals(p.Name, name, StringComparison.CurrentCultureIgnoreCase)) return true;
             return false;
         }
 

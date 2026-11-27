@@ -152,6 +152,8 @@ namespace BaronFan
                 throw new PawnIoMissingException(L.T("io.err.pawnio"));
             LibraryPath = dll;
 
+            // Heruntergeladene DLL (Internet-Markierung) würde .NET nicht laden -> Markierung vorher entfernen
+            InternetMark.Remove(dll);
             _io = new PawnIoBridge(dll);
             _isaMutex = new Mutex(false, "Global\\Access_ISABUS.HTP.Method");
 

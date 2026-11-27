@@ -40,6 +40,20 @@ namespace BaronFan
         /// <summary>Modelle, auf denen die direkte Lüftersteuerung über den ITE-Chip auf echter Hardware geprüft wurde.</summary>
         public static readonly string[] VerifiedFanModels = new string[] { "Predator PO3-655" };
 
+        /// <summary>
+        /// Von Nutzern per Lüftertest gemeldete Modelle (gleicher ITE 0x8637, alle drei Lüfter reagierten). Sie gelten
+        /// ohne eigenen Test als freigeschaltet, bekommen aber NICHT die nur am PO3-655 gemessenen Registerwerte und
+        /// starten mit der vorsichtigen 70-%-Höchstgrenze. Der Chip wird beim Start weiterhin geprüft (nur ITE 0x8637).
+        ///   PO3-630 (Board PO3-630, BIOS R01-A4): Bericht vom 27.11.2026 – CPU 15→25 %, Front/Heck 6→16 % reagierten.
+        /// </summary>
+        public static readonly string[] ReportedFanModels = new string[] { "Predator PO3-630" };
+
+        public static bool IsReported(string model)
+        {
+            foreach (string m in ReportedFanModels) if (string.Equals(m, model, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
         public string Manufacturer = "";
         public string Model = "";
         public string Board = "";
@@ -73,7 +87,7 @@ namespace BaronFan
         {
             get
             {
-                if (IsBuiltInVerified(Model)) return true;
+                if (IsBuiltInVerified(Model) || IsReported(Model)) return true;
                 lock (_localVerified)
                     foreach (string m in _localVerified) if (string.Equals(m, Model, StringComparison.OrdinalIgnoreCase)) return true;
                 return false;

@@ -344,6 +344,7 @@ namespace BaronFan
                 try
                 {
                     File.Copy(src, dst, true);
+                    InternetMark.Remove(dst); // File.Copy übernimmt die Internet-Markierung aus dem entpackten ZIP
                     return;
                 }
                 catch (IOException)

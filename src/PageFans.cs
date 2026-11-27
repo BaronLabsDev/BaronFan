@@ -76,20 +76,21 @@ namespace BaronFan
             };
 
             // Positionen nach Textbreite, damit längere Übersetzungen nicht in die Zahlenfelder ragen
-            Label lHyst = Theme.Label(L.T("fans.hysteresis"), Theme.Body, Theme.Muted);
+            // (endgültige x-Positionen setzt Relayout – erst dann stimmt die Textbreite der Beschriftungen)
+            Label lHyst = _lHyst = Theme.Label(L.T("fans.hysteresis"), Theme.Body, Theme.Muted);
             lHyst.Location = new Point(Theme.S(16), Theme.S(272));
             _hyst = Theme.Number(0, 10, 2, Theme.S(50));
             _hyst.Location = new Point(lHyst.Right + Theme.S(6), Theme.S(269));
-            Label lHystU = Theme.Label("°C", Theme.Body, Theme.Muted);
+            Label lHystU = _lHystU = Theme.Label("°C", Theme.Body, Theme.Muted);
             lHystU.Location = new Point(_hyst.Right + Theme.S(3), Theme.S(272));
             _hyst.ValueChanged += delegate { if (_sync || _cfg == null) return; _cfg.HysteresisC = (int)_hyst.Value; Changed(); };
             tips.SetToolTip(_hyst, L.T("fans.hysteresis.tip"));
 
-            Label lRamp = Theme.Label(L.T("fans.ramp"), Theme.Body, Theme.Muted);
+            Label lRamp = _lRamp = Theme.Label(L.T("fans.ramp"), Theme.Body, Theme.Muted);
             lRamp.Location = new Point(Math.Max(Theme.S(176), lHystU.Right + Theme.S(14)), Theme.S(272));
             _ramp = Theme.Number(1, 25, 2, Theme.S(50));
             _ramp.Location = new Point(lRamp.Right + Theme.S(6), Theme.S(269));
-            Label lRampU = Theme.Label("%", Theme.Body, Theme.Muted);
+            Label lRampU = _lRampU = Theme.Label("%", Theme.Body, Theme.Muted);
             lRampU.Location = new Point(_ramp.Right + Theme.S(3), Theme.S(272));
             _ramp.ValueChanged += delegate { if (_sync || _cfg == null) return; _cfg.RampPercent = (int)_ramp.Value; Changed(); };
             tips.SetToolTip(_ramp, L.T("fans.ramp.tip"));
@@ -134,8 +135,31 @@ namespace BaronFan
             Resize += delegate { Relayout(); };
         }
 
+        /// <summary>Nur für Screenshots (--render-ui): erweiterte Einstellungen auf- oder zuklappen.</summary>
+        public void PreviewAdvanced(bool open)
+        {
+            _advanced = open;
+            _advLink.Text = L.T("fans.advanced") + (_advanced ? " ▴" : " ▾");
+            Relayout();
+        }
+
         private bool _advanced;
         private readonly Label _hint, _advLink;
+        private readonly Label _lHyst, _lHystU, _lRamp, _lRampU;
+
+        /// <summary>Zeile „Hysterese … °C   Rampe … %“ nach der tatsächlichen Textbreite anordnen (sonst überlappt das
+        /// Zahlenfeld die Beschriftung – die Breite steht beim Erzeugen der Karte noch nicht fest).</summary>
+        private void LayoutAdvancedRow()
+        {
+            int gap = Theme.S(4);
+            _hyst.Width = _ramp.Width = Theme.S(46);
+            _lHyst.Left = Theme.S(16);
+            _hyst.Left = _lHyst.Left + _lHyst.PreferredWidth + gap;
+            _lHystU.Left = _hyst.Right + Theme.S(2);
+            _lRamp.Left = _lHystU.Left + _lHystU.PreferredWidth + Theme.S(10);
+            _ramp.Left = _lRamp.Left + _lRamp.PreferredWidth + gap;
+            _lRampU.Left = _ramp.Right + Theme.S(2);
+        }
         private readonly List<Control> _advControls = new List<Control>();
         private readonly List<Control> _manualControls = new List<Control>();
 
@@ -151,6 +175,7 @@ namespace BaronFan
             _advLink.Visible = curve;
             bool adv = _advanced && curve;
             foreach (Control c in _advControls) c.Visible = adv;
+            if (adv) LayoutAdvancedRow();
             _source.Width = Math.Max(Theme.S(120), w - _source.Left - Theme.S(16));
             int top = adv ? Theme.S(306) : Theme.S(230);
             _curve.Visible = curve;
@@ -413,6 +438,19 @@ namespace BaronFan
         public void RefreshLimits()
         {
             for (int i = 0; i < 3; i++) _cards[i].SetLimit(Core.Settings.FanMaxPercent[i]);
+        }
+
+        /// <summary>Nur für Screenshots (--render-ui).</summary>
+        public void PreviewAdvanced(bool open)
+        {
+            foreach (FanCard c in _cards) c.PreviewAdvanced(open);
+        }
+
+        /// <summary>Profile wurden außerhalb dieser Seite geändert (z. B. Umschalten des CPU-Kühlers) – neu anzeigen.</summary>
+        public void ReloadWorking()
+        {
+            BindWorking();
+            RefreshProfileList();
         }
 
         private void BindWorking()

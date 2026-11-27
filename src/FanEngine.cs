@@ -91,6 +91,12 @@ namespace BaronFan
         private readonly object _tickLock = new object();
 
         private FanProfile _requested = null;
+        // Neue Einstellung für einen Lüfter (Profilwechsel/Kurve geändert): Ruhemodus-Haltewert verwerfen und für
+        // kurze Zeit schneller auf den neuen Sollwert fahren – sonst blieb die alte Drehzahl bis zu 20 s stehen.
+        private readonly bool[] _cfgChanged = new bool[3];
+        private readonly DateTime[] _settleUntil = new DateTime[] { DateTime.MinValue, DateTime.MinValue, DateTime.MinValue };
+        private const int SettleSeconds = 10;
+        private const int SettleStepPercent = 5;
         private readonly double[] _avgDuty = new double[] { -1, -1, -1 };
         private readonly double[] _smoothed = new double[] { -1, -1, -1 };
         private readonly int[] _lastEffTemp = new int[] { -1, -1, -1 };
@@ -262,6 +268,8 @@ namespace BaronFan
                         _releaseUntil[i] = DateTime.UtcNow.AddMilliseconds(2500); // sanft an das BIOS übergeben
                     else if (next != FanMode.Auto)
                         _releaseUntil[i] = DateTime.MinValue;
+                    if (_requested == null || Json.Serialize(_requested.Fans[i]) != Json.Serialize(copy.Fans[i]))
+                        _cfgChanged[i] = true;
                 }
                 _requested = copy;
                 return !_safetyActive;
@@ -521,10 +529,12 @@ namespace BaronFan
 
             FanProfile prof;
             bool safety;
+            bool[] cfgChanged = new bool[3];
             lock (_sync)
             {
                 prof = _requested;
                 safety = _safetyActive;
+                for (int i = 0; i < 3; i++) { cfgChanged[i] = _cfgChanged[i]; _cfgChanged[i] = false; }
             }
             if (prof == null) return;
 
@@ -630,6 +640,12 @@ namespace BaronFan
                     }
                     _lastModes[i] = mode;
                 }
+                if (cfgChanged[i] && mode == FanMode.Curve)
+                {
+                    _held[i] = -1;        // Ruhemodus: sofort den Wert der neuen Kurve übernehmen
+                    _lastEffTemp[i] = -1; // Hysterese neu beginnen
+                    _settleUntil[i] = now.AddSeconds(SettleSeconds);
+                }
 
                 bool handToBios = false;
                 if (mode == FanMode.Manual)
@@ -689,6 +705,9 @@ namespace BaronFan
                         double step = Math.Max(1, fc.RampPercent);
                         // Hochregeln schneller als Herunterregeln (Kühlung hat Vorrang) – im Ruhemodus nur bei großen Sprüngen
                         bool fastUp = !QuietMode || desired - _smoothed[i] >= 15;
+                        // Nach einem Profilwechsel zügig (aber ohne harten Sprung) auf die neue Drehzahl fahren
+                        bool settling = now < _settleUntil[i];
+                        if (settling) { step = Math.Max(step, SettleStepPercent); fastUp = false; }
                         if (desired > _smoothed[i]) _smoothed[i] = Math.Min(desired, _smoothed[i] + step * (fastUp ? 2 : 1));
                         else if (desired < _smoothed[i]) _smoothed[i] = Math.Max(desired, _smoothed[i] - step);
                         _smoothed[i] = Math.Min(_smoothed[i], EffMax(i));
