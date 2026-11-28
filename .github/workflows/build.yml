@@ -20,7 +20,7 @@ jobs:
       - name: Kompilieren und packen
         shell: powershell
         run: |
-          $version = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.Substring(1) } else { '1.1.1' }
+          $version = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME.Substring(1) } else { '1.1.2' }
           .\Build.ps1 -Package -Version $version
 
       - uses: actions/upload-artifact@v4
