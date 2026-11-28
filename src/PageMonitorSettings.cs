@@ -759,8 +759,9 @@ namespace BaronFan
             sb.AppendLine(Row("report.diag.gpuFan") + L.F("report.diag.gpuFanValue", gt.Temp,
                 gt.Percent.Length > 0 ? gt.Percent[0] : -1, gt.Rpm.Length > 0 ? gt.Rpm[0] : -1, gt.Mode, gt.Controlled, gt.Emergency));
             sb.AppendLine(Row("report.diag.emergency") + (t.SafetyActive ? L.F("report.diag.emergencyYes", t.SafetyReason) : L.T("common.no")));
-            sb.AppendLine(L.F("report.diag.bios", t.BiosCorrections));
+            sb.AppendLine(L.F("report.diag.bios", t.BiosCorrections, Core.Fans.HoldIntervalMs));
             sb.AppendLine(L.F("report.diag.isa", ItePwmController.MaxLockMs));
+            sb.AppendLine(L.F("report.diag.stalls", StallWatch.Count, StallWatch.CountWhileControlled, StallWatch.MaxMs));
             string stale = (t.RpmStale[0] ? "CPU " : "") + (t.RpmStale[1] ? L.T("chart.legend.front") + " " : "") + (t.RpmStale[2] ? L.T("chart.legend.rear") : "");
             sb.AppendLine(L.F("report.diag.repairs", t.RegisterRepairs, stale.Length > 0 ? stale : L.T("scan.none")));
             sb.AppendLine(Row("report.diag.limits") + L.F("report.diag.limitsValue",

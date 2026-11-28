@@ -142,11 +142,27 @@ namespace BaronFan
 
         // ---------------- Sensoren ----------------
 
+        private DateTime _lastSlowLog = DateTime.MinValue;
+
         public bool TryReadSensor(int sensorId, out int value)
         {
             value = -1;
             ulong raw;
-            if (!Invoke("GetGamingSysInfo", (uint)((sensorId << 8) | 0x01), false, out raw)) return false;
+            // Nie gleichzeitig mit unseren eigenen Port-Zugriffen auf den Lüfterchip (ACPI liest die Drehzahlen
+            // vermutlich vom selben Chip). Ist der Chip gerade belegt, diese Abfrage auslassen – der nächste Takt holt sie nach.
+            if (!System.Threading.Monitor.TryEnter(HwGate.Sync, 300)) return false;
+            bool ok;
+            int start = Environment.TickCount;
+            HwGate.WmiBegin();
+            try { ok = Invoke("GetGamingSysInfo", (uint)((sensorId << 8) | 0x01), false, out raw); }
+            finally { HwGate.WmiEnd(); System.Threading.Monitor.Exit(HwGate.Sync); }
+            int ms = Environment.TickCount - start;
+            if (ms > 1000 && (DateTime.UtcNow - _lastSlowLog).TotalSeconds > 60)
+            {
+                _lastSlowLog = DateTime.UtcNow;
+                Log.Warn("Acer-WMI-Sensorabfrage dauerte " + ms + " ms (Sensor " + sensorId + ").");
+            }
+            if (!ok) return false;
             if ((raw & 0xFF) != 0) return false;
             value = (int)((raw >> 8) & 0xFFFF);
             return true;

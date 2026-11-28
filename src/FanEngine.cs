@@ -59,6 +59,16 @@ namespace BaronFan
         /// <summary>Drehzahl-Obergrenze je Lüfter (0 = keine). Standard: Gehäuselüfter 2500 U/min.</summary>
         public int[] MaxRpm = new int[] { 0, 2500, 2500 };
         private readonly int[] _overRpmTicks = new int[3];
+        // Nachlauf: Nach Übernahme oder Absenkung braucht ein schneller Lüfter einige Sekunden, bis er langsamer dreht.
+        // In dieser Zeit wird die Drehzahl-Obergrenze nicht geprüft – sonst hing die Höchstgrenze davon ab, wie schnell
+        // das BIOS den Lüfter beim Start der App gerade drehen ließ (gemeldet am PO3-630).
+        private readonly int[] _lastWritten = new int[] { -1, -1, -1 };
+        private readonly DateTime[] _spinDownUntil = new DateTime[] { DateTime.MinValue, DateTime.MinValue, DateTime.MinValue };
+        private const int SpinDownSeconds = 8;
+
+        /// <summary>Takt des Halte-Wächters. 50 ms nur auf dem gemessenen PO3-655 (dort ohne Hänger geprüft);
+        /// auf anderen Modellen seltener, damit weniger Zugriffe mit denen des BIOS zusammenfallen.</summary>
+        public int HoldIntervalMs = 250;
         private readonly DateTime[] _lastRpmCapLog = new DateTime[] { DateTime.MinValue, DateTime.MinValue, DateTime.MinValue };
 
         // Eingefrorene Drehzahlmessung: Ein echter Lüfter schwankt immer um einige U/min. Ist der Wert 20 s lang exakt
@@ -182,7 +192,9 @@ namespace BaronFan
                         // Rückgabe deutlich über der Anlaufschwelle: bei ~8 % (0x15) pendelte das BIOS ±4 um die
                         // Stillstandsgrenze -> Gehäuselüfter liefen an und blieben wieder stehen. Jetzt 50 % / 20 % / 20 %.
                         ite.RestoreFloor[0] = 0x80; ite.RestoreFloor[1] = 0x33; ite.RestoreFloor[2] = 0x33;
+                        HoldIntervalMs = 50;
                     }
+                    else HoldIntervalMs = 250;
                     ite.Initialize();
                     ite.SampleBiosDuty(); // BIOS-Tastgrad über ~1 s messen – außerhalb der ISA-Sperre
                     _ite = ite;
@@ -247,7 +259,7 @@ namespace BaronFan
                     }
                     catch { /* Bus kurz belegt – nächster Durchlauf */ }
                 }
-                Thread.Sleep(50);
+                Thread.Sleep(Math.Max(50, HoldIntervalMs));
             }
         }
 
@@ -309,6 +321,7 @@ namespace BaronFan
         public void Suspend()
         {
             if (_suspended) return;
+            StallWatch.NotePowerEvent();
             _suspended = true;
             Log.Info("Standby/Abmelden: Lüfter werden an das BIOS übergeben.");
             lock (_tickLock) // wartet, bis ein laufender Regeltakt fertig ist
@@ -330,6 +343,7 @@ namespace BaronFan
         public void Resume()
         {
             if (!_suspended) return;
+            StallWatch.NotePowerEvent();
             _graceStart = DateTime.UtcNow;
             _suspended = false;
             _wake.Set();
@@ -737,8 +751,11 @@ namespace BaronFan
                     {
                         if (writeManual)
                         {
+                            if (!_controlled[i] || _lastWritten[i] < 0 || desired < _lastWritten[i])
+                                _spinDownUntil[i] = now.AddSeconds(SpinDownSeconds);
                             _ite.SetManualUnlocked(i, desired, MinPercent[i]);
                             _controlled[i] = true;
+                            _lastWritten[i] = desired;
                         }
                         else
                         {
@@ -747,6 +764,7 @@ namespace BaronFan
                                 _ite.RestoreFanUnlocked(i);
                                 _controlled[i] = _ite.IsTouched(i);
                                 _smoothed[i] = -1;
+                                _lastWritten[i] = -1;
                             }
                             int d = _ite.ReadDutyUnlocked(i);
                             _avgDuty[i] = _avgDuty[i] < 0 ? d : 0.9 * _avgDuty[i] + 0.1 * d;
@@ -757,7 +775,8 @@ namespace BaronFan
                         TrackFrozen(i, t.Rpm[i]);
 
                         // Drehzahl-Obergrenze: zu schnell -> Höchstgrenze in kleinen Schritten senken, bis sie passt
-                        if (writeManual && MaxRpm[i] > 0 && !_rpmStale[i] && t.Rpm[i] > MaxRpm[i])
+                        // (erst wenn der Lüfter nach Übernahme/Absenkung ausgelaufen ist – siehe _spinDownUntil)
+                        if (writeManual && MaxRpm[i] > 0 && !_rpmStale[i] && t.Rpm[i] > MaxRpm[i] && now >= _spinDownUntil[i])
                         {
                             _overRpmTicks[i]++;
                             if (_overRpmTicks[i] >= 2)

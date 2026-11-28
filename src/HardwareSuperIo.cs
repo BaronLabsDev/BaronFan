@@ -16,6 +16,95 @@ namespace BaronFan
     }
 
     /// <summary>
+    /// Prozessweite Sperre für alles, was (direkt oder über ACPI) den Lüfterchip anspricht: unsere Port-Zugriffe und
+    /// unsere Acer-WMI-Sensorabfragen. Merkt sich außerdem, was gerade läuft – für die Hänger-Diagnose (StallWatch).
+    /// </summary>
+    public static class HwGate
+    {
+        public static readonly object Sync = new object();
+        private static volatile string _holder;
+        private static int _holderTick;
+        private static volatile bool _wmiActive;
+        private static int _wmiTick;
+
+        internal static void Enter(string caller) { _holderTick = Environment.TickCount; _holder = caller; }
+        internal static void Leave() { _holder = null; }
+        public static void WmiBegin() { _wmiTick = Environment.TickCount; _wmiActive = true; }
+        public static void WmiEnd() { _wmiActive = false; }
+
+        /// <summary>Was in diesem Moment läuft (für das Log), z. B. „Chipzugriff (Tick) seit 1840 ms“.</summary>
+        public static string Describe()
+        {
+            int now = Environment.TickCount;
+            List<string> parts = new List<string>();
+            string h = _holder;
+            if (h != null) parts.Add("Chipzugriff (" + (h.Length > 0 ? h : "?") + ") seit " + (now - _holderTick) + " ms");
+            if (_wmiActive) parts.Add("WMI-Sensorabfrage seit " + (now - _wmiTick) + " ms");
+            return parts.Count == 0 ? "kein Hardwarezugriff von BaronFan aktiv" : string.Join(", ", parts.ToArray());
+        }
+    }
+
+    /// <summary>
+    /// Erkennt Systemhänger: Ein Thread mit höchster Priorität schläft 100 ms; dauert es deutlich länger, stand das
+    /// ganze System (z. B. lange SMI-Unterbrechung des BIOS). Ins Log kommt, ob die Lüftersteuerung aktiv war und
+    /// welcher Hardwarezugriff von BaronFan gerade lief – so lassen sich gemeldete Freezes zuordnen.
+    /// </summary>
+    public static class StallWatch
+    {
+        public const int ThresholdMs = 1500;
+        private static int _count, _countControlled, _maxMs, _logged;
+        private static int _lastPowerTick = Environment.TickCount;
+        private static Thread _thread;
+
+        /// <summary>Liefert true, solange BaronFan Lüfter selbst regelt.</summary>
+        public static Func<bool> FansControlled;
+
+        public static int Count { get { return _count; } }
+        public static int CountWhileControlled { get { return _countControlled; } }
+        public static int MaxMs { get { return _maxMs; } }
+
+        /// <summary>Standby/Ruhezustand/Abmelden: Lücken kurz danach sind keine Hänger.</summary>
+        public static void NotePowerEvent() { _lastPowerTick = Environment.TickCount; }
+
+        public static void Start()
+        {
+            if (_thread != null) return;
+            _thread = new Thread(Loop);
+            _thread.IsBackground = true;
+            _thread.Name = "Hänger-Erkennung";
+            _thread.Priority = ThreadPriority.Highest;
+            _thread.Start();
+        }
+
+        private static void Loop()
+        {
+            while (true)
+            {
+                int before = Environment.TickCount;
+                Thread.Sleep(100);
+                int after = Environment.TickCount;
+                int gap = after - before - 100;
+                if (gap < ThresholdMs || gap > 120000) continue;         // > 2 min: Standby/Ruhezustand
+                if (after - _lastPowerTick < 60000) continue;            // kurz nach Standby/Abmelden
+                Record(gap);
+            }
+        }
+
+        private static void Record(int gap)
+        {
+            bool controlled = false;
+            try { Func<bool> f = FansControlled; controlled = f != null && f(); } catch { }
+            Interlocked.Increment(ref _count);
+            if (controlled) Interlocked.Increment(ref _countControlled);
+            if (gap > _maxMs) _maxMs = gap;
+            if (_logged >= 50) return; // Log nicht fluten
+            _logged++;
+            Log.Warn("Systemhänger erkannt: ca. " + gap + " ms stand das ganze System. Lüftersteuerung aktiv: " +
+                     (controlled ? "ja" : "nein") + ". Dabei: " + HwGate.Describe() + ".");
+        }
+    }
+
+    /// <summary>
     /// Kapselt den PawnIO-LPC-Zugriff aus LibreHardwareMonitorLib (Typ LibreHardwareMonitor.PawnIo.LpcIo, intern)
     /// per Reflection. PawnIO ist ein signierter Treiber, der nur Zugriff auf Super-I/O-Ports erlaubt.
     /// </summary>
@@ -222,14 +311,17 @@ namespace BaronFan
         private sealed class IsaLock : IDisposable
         {
             private Mutex _m;
+            private readonly bool _gate;
             private readonly System.Diagnostics.Stopwatch _sw = System.Diagnostics.Stopwatch.StartNew();
             private readonly string _caller;
-            public IsaLock(Mutex m, string caller) { _m = m; _caller = caller; }
+            public IsaLock(Mutex m, bool gate, string caller) { _m = m; _gate = gate; _caller = caller; HwGate.Enter(caller); }
             public void Dispose()
             {
                 if (_m == null) return;
                 try { _m.ReleaseMutex(); } catch { }
                 _m = null;
+                HwGate.Leave();
+                if (_gate) Monitor.Exit(HwGate.Sync);
                 long ms = _sw.ElapsedMilliseconds;
                 long prev;
                 do { prev = System.Threading.Interlocked.Read(ref _maxLockMs); }
@@ -244,15 +336,44 @@ namespace BaronFan
 
         public IDisposable Lock(int timeoutMs, [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
         {
+            return LockCore(timeoutMs, false, caller);
+        }
+
+        /// <summary>Wie Lock, aber für die Rückgabe an das BIOS: Hängt ein eigener WMI-Aufruf, wird nach Ablauf der Zeit
+        /// trotzdem (nur mit der ISA-Sperre) geschrieben – die Rückgabe darf nie an einem hängenden Sensor scheitern.</summary>
+        public IDisposable LockEssential(int timeoutMs, [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
+        {
+            return LockCore(timeoutMs, true, caller);
+        }
+
+        private IDisposable LockCore(int timeoutMs, bool essential, string caller)
+        {
+            // 1. Prozessinterne Sperre: Unsere eigenen Acer-WMI-Sensorabfragen (ACPI greift dabei vermutlich auf denselben
+            //    Chip zu) und unsere Port-Zugriffe sollen sich nie überschneiden.
+            bool gate = Monitor.TryEnter(HwGate.Sync, timeoutMs);
+            if (!gate && !essential) throw new TimeoutException(L.T("io.err.busy"));
+            // 2. Systemweite ISA-Sperre (geteilt mit HWiNFO, LibreHardwareMonitor, FanControl …)
+            bool got;
             try
             {
-                if (!_isaMutex.WaitOne(timeoutMs)) throw new TimeoutException(L.T("io.err.busy"));
+                got = _isaMutex.WaitOne(timeoutMs);
             }
             catch (AbandonedMutexException)
             {
                 Log.Warn("ISA-Bus-Sperre war verwaist (anderes Tool beendet) – übernommen.");
+                got = true;
             }
-            return new IsaLock(_isaMutex, caller);
+            catch
+            {
+                if (gate) Monitor.Exit(HwGate.Sync);
+                throw;
+            }
+            if (!got)
+            {
+                if (gate) Monitor.Exit(HwGate.Sync);
+                throw new TimeoutException(L.T("io.err.busy"));
+            }
+            return new IsaLock(_isaMutex, gate, caller);
         }
 
         private int Get(byte reg)
@@ -561,7 +682,7 @@ namespace BaronFan
         public void RestoreAll()
         {
             if (!Ready) return;
-            using (Lock(1500))
+            using (LockEssential(1500))
             {
                 RestoreAllUnlocked();
             }

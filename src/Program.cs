@@ -10,9 +10,9 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("BaronLabs")]
 [assembly: AssemblyProduct("BaronFan")]
 [assembly: AssemblyCopyright("© 2026 BaronLabs · GPL-3.0")]
-[assembly: AssemblyVersion("1.1.1.0")]
-[assembly: AssemblyFileVersion("1.1.1.0")]
-[assembly: AssemblyInformationalVersion("1.1.1")]
+[assembly: AssemblyVersion("1.1.2.0")]
+[assembly: AssemblyFileVersion("1.1.2.0")]
+[assembly: AssemblyInformationalVersion("1.1.2")]
 
 namespace BaronFan
 {
@@ -131,6 +131,12 @@ namespace BaronFan
             Settings.WorkingFanProfile = working;
             Fans.ApplyProfile(working);
             Fans.Start();
+            if (!preview)
+            {
+                FanEngine fe = Fans;
+                StallWatch.FansControlled = () => fe.HardwareReady && fe.Chip.AnyTouched;
+                StallWatch.Start(); // protokolliert Systemhänger (Freeze-Meldungen zuordnen)
+            }
 
             Lighting = new LightingService(Wmi);
             Lighting.ReadOnly = preview;
