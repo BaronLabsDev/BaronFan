@@ -72,14 +72,23 @@ namespace BaronFan
             if (core.Wmi != null && core.Wmi.Available)
             {
                 Add(r, L.T("scan.firmware"), L.F("scan.firmware.present", core.Wmi.LedLongForm ? "16" : "8"));
-                List<int> areas = core.Wmi.ProbeAreas();
+                // Während der Lüftersteuerung keine Firmware-Abfragen (Sensoren hingen auf dem PO3-630 gelegentlich 2,6 s):
+                // Lichtzonen dann aus der Erkennung beim Start statt 8 neuer WMI-Aufrufe.
+                bool fwPaused = core.Fans != null && core.Fans.HardwareReady && core.Fans.Chip.AnyTouched;
+                List<int> areas = new List<int>();
+                if (fwPaused) for (int z = 0; z < LightZones.Count; z++) areas.Add(LightZones.Area(z));
+                else areas = core.Wmi.ProbeAreas();
                 Add(r, L.T("scan.zones"), areas.Count == 0 ? L.T("scan.zones.none") : string.Join(", ", areas.ConvertAll(delegate(int a) { return L.F("scan.zones.area", a); }).ToArray()));
                 List<string> sens = new List<string>();
                 int v;
-                if (core.Wmi.TryReadSensor(AcerGamingWmi.SensorCpuTemp, out v)) sens.Add("CPU " + v + " °C");
-                if (core.Wmi.TryReadSensor(AcerGamingWmi.SensorSysTemp, out v)) sens.Add(L.T("scan.sensor.system") + " " + v + " °C");
-                foreach (int id in new int[] { AcerGamingWmi.SensorCpuFan, AcerGamingWmi.SensorSysFan1, AcerGamingWmi.SensorSysFan2, AcerGamingWmi.SensorSysFan3 })
-                    if (core.Wmi.TryReadSensor(id, out v)) sens.Add(L.F("scan.sensor.fan", id, v));
+                if (fwPaused) sens.Add(L.T("scan.sensors.paused"));
+                else
+                {
+                    if (core.Wmi.TryReadSensor(AcerGamingWmi.SensorCpuTemp, out v)) sens.Add("CPU " + v + " °C");
+                    if (core.Wmi.TryReadSensor(AcerGamingWmi.SensorSysTemp, out v)) sens.Add(L.T("scan.sensor.system") + " " + v + " °C");
+                    foreach (int id in new int[] { AcerGamingWmi.SensorCpuFan, AcerGamingWmi.SensorSysFan1, AcerGamingWmi.SensorSysFan2, AcerGamingWmi.SensorSysFan3 })
+                        if (core.Wmi.TryReadSensor(id, out v)) sens.Add(L.F("scan.sensor.fan", id, v));
+                }
                 Add(r, L.T("scan.sensors"), sens.Count == 0 ? L.T("scan.none") : string.Join(", ", sens.ToArray()));
             }
             else Add(r, L.T("scan.firmware"), core.Wmi != null ? core.Wmi.Status : L.T("common.notAvailable"));
@@ -173,6 +182,27 @@ namespace BaronFan
         /// <summary>Höchstgrenze, mit der ein per Test freigeschaltetes Fremdmodell startet.</summary>
         public const int UnknownModelMaxPercent = 70;
 
+        // ---- Abbruch beim Beenden / Standby / Abmelden ----
+        // Der Test nutzt einen eigenen ItePwmController, den FanEngine.Shutdown nicht kennt. Ohne Abbruch blieb ein Lüfter
+        // nach dem Beenden auf dem Testwert stehen (der Thread-Pool-Thread endet beim Prozessende hart).
+        private static volatile bool _exitRequested;
+        private static int _abortGeneration;
+        private static readonly ManualResetEvent _testIdle = new ManualResetEvent(true);
+
+        /// <summary>Bricht einen laufenden Lüftertest ab und wartet, bis er alle Lüfter an das BIOS zurückgegeben hat.
+        /// exiting = BaronFan wird beendet (danach startet kein Test mehr). false = nicht rechtzeitig fertig geworden.</summary>
+        public static bool AbortFanTest(bool exiting, int waitMs)
+        {
+            if (exiting) _exitRequested = true;
+            Interlocked.Increment(ref _abortGeneration);
+            return _testIdle.WaitOne(waitMs);
+        }
+
+        private static bool TestCancelled(int generation)
+        {
+            return _exitRequested || Thread.VolatileRead(ref _abortGeneration) != generation;
+        }
+
         /// <summary>Teststufe für einen Lüfter, der gerade mit pct0 % läuft: höchstens +10, nie über 40 %.
         /// Ergebnis &lt;= pct0 bedeutet: Lüfter wird nicht verändert.</summary>
         public static int TestTarget(int pct0)
@@ -195,6 +225,8 @@ namespace BaronFan
             CompatScanResult r = new CompatScanResult();
             r.TestDone = true;
             if (core.Fans.HardwareReady) { r.Verdict = L.T("test.alreadyRunning"); return r; }
+            int generation = Thread.VolatileRead(ref _abortGeneration);
+            _testIdle.Reset();
             ItePwmController ite = new ItePwmController("scan");
             try
             {
@@ -203,6 +235,7 @@ namespace BaronFan
                 for (int i = 0; i < 3 && !r.TestAborted; i++)
                 {
                     string name = FanEngine.FanNames[i];
+                    if (TestCancelled(generation)) { r.TestAborted = true; r.Lines.Add(L.F("test.aborted", L.T("test.stop.cancelled"))); break; }
                     if (TooHot(core)) { r.TestAborted = true; r.Lines.Add(L.T("test.abortedHot")); break; }
                     int rpm0 = AverageRpm(ite, i, 3);
                     if (rpm0 <= 0) { r.Lines.Add(L.F("test.noSignal", name)); continue; }
@@ -227,6 +260,8 @@ namespace BaronFan
                         for (int k = 1; k <= TestHoldMs / 50; k++)
                         {
                             Thread.Sleep(50);
+                            // Beenden/Standby/Abmelden: sofort zurückgeben (finally unten), nicht erst nach 3 s
+                            if (TestCancelled(generation)) { stop = L.T("test.stop.cancelled"); break; }
                             try { using (ite.Lock(40)) ite.RefreshHeldUnlocked(); } catch { }
                             if (k % 10 != 0) continue; // alle 0,5 s prüfen
                             int now;
@@ -266,6 +301,7 @@ namespace BaronFan
             {
                 try { ite.RestoreAllAndForget(); } catch { }
                 ite.Dispose();
+                _testIdle.Set();
             }
             r.Verdict = r.Responding > 0 && !r.TestAborted
                 ? L.F("test.verdict.ok", r.Responding)

@@ -131,6 +131,25 @@ namespace BaronFan
 
         public int CpuLimitC = 75;
         public int GpuLimitC = 80;
+
+        /// <summary>
+        /// Zweite, von der Register-Zuordnung unabhängige Notfallprüfung über die Pakettemperatur aus der CPU (MSR): Notfall,
+        /// wenn sie die Drosselgrenze der CPU (TjMax, je nach CPU-Modell, aus MSR 0x1A2) minus diesen Abstand erreicht –
+        /// und zwar MsrEmergencyHoldTicks Regeltakte am Stück (kurze Lastspitzen lösen nicht aus).
+        /// Bewusst NICHT „CpuLimitC + fester Abstand“: Gemessen am PO3-655 liegt MSR unter Last bis zu 17 °C über dem
+        /// Mainboard-Wert, gegen den CpuLimitC gilt (je nach CPU/Kühler/Board verschieden) – ein fester Abstand von 10 °C
+        /// hätte schon vor der eingestellten Grenze ausgelöst. Rückfallnetz für eine falsche Sensorzuordnung.
+        /// </summary>
+        public const int MsrEmergencyBelowTjMaxC = 5;
+        private const int MsrEmergencyHoldTicks = 10; // 5 s bei 500-ms-Takt
+        private int _msrHotTicks;
+
+        /// <summary>MSR-Notfallgrenze (°C) für diese CPU: TjMax − 5 (TjMax unbekannt: 100 °C angenommen).</summary>
+        public static int MsrEmergencyC(SensorSnapshot s)
+        {
+            int tj = s != null && s.CpuTjMax >= 70 && s.CpuTjMax <= 120 ? s.CpuTjMax : 100;
+            return tj - MsrEmergencyBelowTjMaxC;
+        }
         public int WatchdogSeconds = 5;
         public bool AutoResume = true;
 
@@ -300,6 +319,12 @@ namespace BaronFan
                     message = L.F("fan.msg.tooWarm", s.CpuTemp, s.GpuTemp);
                     return false;
                 }
+                int msrLimit = MsrEmergencyC(s) - 3;
+                if (s.CpuMsr > 0 && (DateTime.UtcNow - s.CpuMsrTime).TotalSeconds <= WatchdogSeconds && s.CpuMsr >= msrLimit)
+                {
+                    message = L.F("fan.msg.tooWarmMsr", s.CpuMsr, msrLimit);
+                    return false;
+                }
                 _safetyActive = false;
                 _safetyReason = "";
                 message = L.T("fan.msg.resumed");
@@ -384,7 +409,23 @@ namespace BaronFan
             ItePwmController ite = _ite;
             if (ite == null || !ite.Ready) return;
 
-            if (smooth && wasRunning && ite.AnyTouched)
+            // Eine laufende Vermessung bemerkt _running = false, bricht ab und gibt ihren Lüfter selbst zurück. Darauf kurz
+            // warten, damit nach der Rückgabe unten niemand mehr schreibt (höchstens 3 s, danach trotzdem zurückgeben).
+            bool tickLocked = Monitor.TryEnter(_tickLock, 3000);
+            if (!tickLocked) Log.Warn("Beenden: Regeltakt/Vermessung reagiert nicht innerhalb von 3 s – Lüfter werden trotzdem zurückgegeben.");
+            try
+            {
+                ShutdownRestore(ite, smooth && wasRunning);
+            }
+            finally
+            {
+                if (tickLocked) Monitor.Exit(_tickLock);
+            }
+        }
+
+        private void ShutdownRestore(ItePwmController ite, bool smooth)
+        {
+            if (smooth && ite.AnyTouched)
             {
                 for (int step = 0; step < 5; step++)
                 {
@@ -556,13 +597,23 @@ namespace BaronFan
             for (int i = 0; i < 3; i++) if (prof.Fans[i].Mode != FanMode.Auto || _controlled[i]) anyRequested = true;
 
             // ---- Sicherheit ----
-            bool overTemp = (cpuValid && cpu >= CpuLimitC) || (gpuValid && gpu >= GpuLimitC);
+            // Zusätzlich die CPU-Pakettemperatur (MSR) gegen die eigene Drosselgrenze der CPU prüfen (TjMax − 5, 5 s am Stück) –
+            // unabhängig davon, welches Chip-Register beim Start der CPU zugeordnet wurde.
+            bool msrValid = s.CpuMsr > 0 && (now - s.CpuMsrTime).TotalSeconds <= WatchdogSeconds;
+            int msrT = msrValid ? s.CpuMsr : -1;
+            int msrLimitC = MsrEmergencyC(s);
+            if (msrValid && msrT >= msrLimitC) _msrHotTicks++; else _msrHotTicks = 0;
+            bool msrHot = _msrHotTicks >= MsrEmergencyHoldTicks; // 5 s am Stück – kurze Lastspitzen zählen nicht
+            bool chipHot = (cpuValid && cpu >= CpuLimitC) || (gpuValid && gpu >= GpuLimitC);
+            bool overTemp = chipHot || msrHot;
             bool inGrace = (now - _graceStart).TotalSeconds <= WatchdogSeconds + 3;
             bool sensorLost = !cpuValid && !gpuValid && !inGrace;
             if (!safety && anyRequested && (overTemp || sensorLost))
             {
-                string reason = overTemp
+                string reason = chipHot
                     ? L.F("fan.safety.overTemp", cpu > 0 ? cpu.ToString() : "–", gpu > 0 ? gpu.ToString() : "–")
+                    : msrHot
+                    ? L.F("fan.safety.overTempMsr", msrT, msrLimitC, gpu > 0 ? gpu.ToString() : "–")
                     : L.F("fan.safety.noSensor", WatchdogSeconds);
                 Log.Warn("NOTFALL: " + reason + " – alle Lüfter an die BIOS-Automatik übergeben.");
                 bool ok = EmergencyRestore();
@@ -585,7 +636,8 @@ namespace BaronFan
             {
                 bool cool = (cpuValid || gpuValid)
                     && (!cpuValid || cpu <= CpuLimitC - 8)
-                    && (!gpuValid || gpu <= GpuLimitC - 8);
+                    && (!gpuValid || gpu <= GpuLimitC - 8)
+                    && (!msrValid || msrT <= msrLimitC - 8);
                 if (!cool) _coolSince = DateTime.MinValue;
                 else if (_coolSince == DateTime.MinValue) _coolSince = now;
                 else if ((now - _coolSince).TotalSeconds >= 60)
@@ -869,11 +921,19 @@ namespace BaronFan
 
         // ---------------- Vermessung ----------------
 
+        /// <summary>Grund, eine laufende Vermessung abzubrechen (Beenden, Standby/Abmelden), oder null.</summary>
+        private string CalibrationStopReason()
+        {
+            if (!_running) return L.T("cal.abortExit");
+            if (_suspended) return L.T("cal.abortStandby");
+            return null;
+        }
+
         /// <summary>
         /// Fährt einen Lüfter stufenweise hoch (40 → 98 %, je 4 s), misst die Drehzahl und bestimmt die höchste stabile Stufe.
         /// Instabil = kein Tachosignal mehr oder Einbruch unter 60 % der vorherigen Stufe (typisch für Abschaltung bei zu hoher Drehzahl).
-        /// Während der Messung ruht die Regelschleife; Abbruch, wenn sich CPU/GPU der Notfallgrenze nähern. Danach regelt wieder das Profil.
-        /// Läuft blockierend – aus einem Hintergrund-Thread aufrufen.
+        /// Während der Messung ruht die Regelschleife; Abbruch, wenn sich CPU/GPU der Notfallgrenze nähern oder BaronFan beendet
+        /// bzw. der PC in den Standby geht. Danach regelt wieder das Profil. Läuft blockierend – aus einem Hintergrund-Thread aufrufen.
         /// </summary>
         public FanCalibrationResult Calibrate(int fan, Action<string> progress)
         {
@@ -894,11 +954,16 @@ namespace BaronFan
                 {
                     foreach (int pct in steps)
                     {
+                        string stop = CalibrationStopReason();
+                        if (stop != null) { r.Aborted = true; r.Message = stop; break; }
                         if (progress != null) progress(FanNames[fan] + ": " + pct + " % …");
                         int sum = 0, n = 0;
                         bool tooHot = false;
                         for (int k = 0; k < 8; k++)
                         {
+                            // Beenden/Standby: sofort aufhören – das finally unten gibt den Lüfter an das BIOS zurück
+                            stop = CalibrationStopReason();
+                            if (stop != null) break;
                             using (_ite.Lock(1000))
                             {
                                 _ite.SetManualUnlocked(fan, pct, MinPercent[fan]);
@@ -910,8 +975,10 @@ namespace BaronFan
                             }
                             Thread.Sleep(500);
                             SensorSnapshot s = _sensors.Get();
-                            if ((s.CpuTemp > 0 && s.CpuTemp >= CpuLimitC - 5) || (s.GpuTemp > 0 && s.GpuTemp >= GpuLimitC - 5)) { tooHot = true; break; }
+                            if ((s.CpuTemp > 0 && s.CpuTemp >= CpuLimitC - 5) || (s.GpuTemp > 0 && s.GpuTemp >= GpuLimitC - 5) ||
+                                (s.CpuMsr > 0 && s.CpuMsr >= MsrEmergencyC(s) - 5)) { tooHot = true; break; }
                         }
+                        if (stop != null) { r.Aborted = true; r.Message = stop; break; }
                         if (tooHot) { r.Aborted = true; r.Message = L.T("cal.tooHot"); break; }
 
                         int rpm = n > 0 ? sum / n : 0;

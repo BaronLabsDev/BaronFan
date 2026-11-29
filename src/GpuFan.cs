@@ -34,6 +34,9 @@ namespace BaronFan
         public int Temp = -1;
         public int[] Percent = new int[0];
         public int[] Rpm = new int[0];
+        /// <summary>Nur Anzeige: Drehzahl gemittelt über die letzten 5 Messungen (~5 s). Die Karte regelt ihre Drehzahl selbst
+        /// nach; der Tacho schwankt dabei auch bei konstantem Sollwert um einige Dutzend U/min.</summary>
+        public int[] RpmShown = new int[0];
         public FanMode Mode = FanMode.Auto;
         public bool Controlled;
         public bool Emergency;
@@ -102,8 +105,27 @@ namespace BaronFan
         private readonly ManualResetEvent _wake = new ManualResetEvent(false);
 
         private bool _controlled, _emergency, _writeFailed;
-        private int _lastWritten = -1, _smoothed = -1, _badTemp, _writeErrors;
+        private int _lastWritten = -1, _badTemp, _writeErrors;
         private DateTime _lastWrite = DateTime.MinValue, _coolSince = DateTime.MinValue;
+
+        // Kennlinie glätten wie bei den Gehäuselüftern (nur die Sollwert-Berechnung – Grenzen und Notfall unverändert):
+        // Temperatur gleitend mitteln, Hysterese beim Abkühlen, „Ruhige Regelung“ (Totband + Haltezeit), Rampe hoch/runter.
+        private const double BaseSmoothSeconds = 4;
+        public volatile bool QuietMode;
+        public volatile int QuietSmoothingSeconds = 15, QuietDeadBandPercent = 4, QuietHoldSeconds = 19;
+        private double _smoothed = -1, _tempEma = -1;
+        private int _lastEffTemp = -1, _held = -1;
+        private bool _cfgChanged;
+        private DateTime _heldSince = DateTime.MinValue, _lastTick = DateTime.MinValue;
+
+        // Anzeige-Mittelwert der Drehzahl (nur aus den ohnehin gelesenen Werten)
+        private const int RpmAvgSamples = 5;
+        private readonly List<int>[] _rpmHist = new List<int>[8];
+
+        // Diagnose (nur Log): Sollwert, Ist-% und U/min-Spanne je Abschnitt, solange BaronFan den GPU-Lüfter steuert.
+        // Alle 30 s in den ersten 10 min nach Übernahme/Änderung, danach alle 5 min – kein Log-Spam.
+        private DateTime _diagSince = DateTime.MinValue, _diagWindowStart = DateTime.MinValue;
+        private int _dPctMin, _dPctMax, _dRpmMin, _dRpmMax, _dTempMin, _dTempMax, _dWrites, _dChanges, _dTargetMin, _dTargetMax;
 
         /// <summary>Notfall beginnt (true) oder endet (false). Wird im Regel-Thread ausgelöst.</summary>
         public event Action<bool> EmergencyChanged;
@@ -278,6 +300,7 @@ namespace BaronFan
             lock (_sync)
             {
                 _cfg = c;
+                _cfgChanged = true;
                 _writeFailed = false;
                 _writeErrors = 0;
             }
@@ -363,11 +386,19 @@ namespace BaronFan
             {
                 FanMode mode = _cfg.Mode;
                 int target = -1;
+                DateTime now = DateTime.UtcNow;
+                // Tatsächlich vergangene Zeit (Apply() weckt den Thread früher) – Glättung und Rampe rechnen pro Sekunde
+                double dt = _lastTick == DateTime.MinValue ? TickMs / 1000.0 : Math.Max(0.05, Math.Min(2.0, (now - _lastTick).TotalSeconds));
+                _lastTick = now;
+                if (_cfgChanged) { _cfgChanged = false; _lastEffTemp = -1; _held = -1; ResetDiag(); }
                 if (!_running || _suspended || !Writable || _writeFailed || mode == FanMode.Auto)
                 {
                     if (_controlled) RestoreDefaultLocked(mode == FanMode.Auto ? "Automatik gewählt" : "Steuerung aus");
                     if (_emergency) { _emergency = false; raiseOff = true; }
                     _smoothed = -1;
+                    _tempEma = -1;
+                    _lastEffTemp = -1;
+                    _held = -1;
                 }
                 else if (temp <= 0)
                 {
@@ -377,6 +408,9 @@ namespace BaronFan
                 else
                 {
                     _badTemp = 0;
+                    // Geglättete Temperatur nur für die Kennlinie – der Notfall unten prüft weiter den Rohwert
+                    double tau = QuietMode ? Math.Max(BaseSmoothSeconds, QuietSmoothingSeconds) : BaseSmoothSeconds;
+                    _tempEma = _tempEma < 0 ? temp : _tempEma + (temp - _tempEma) * Math.Min(1.0, dt / tau);
                     if (temp >= EmergencyC)
                     {
                         if (!_emergency) { _emergency = true; raiseOn = true; Log.Warn("GPU-Lüfter: " + temp + " °C ≥ " + EmergencyC + " °C – Notfall, 100 %."); }
@@ -394,6 +428,8 @@ namespace BaronFan
                                 _emergency = false;
                                 raiseOff = true;
                                 _smoothed = MaxPercent; // von 100 % aus langsam auf den Sollwert
+                                _lastEffTemp = -1;
+                                _held = -1;
                                 Log.Info("GPU-Lüfter: abgekühlt (" + temp + " °C) – Notfall beendet.");
                             }
                         }
@@ -401,20 +437,27 @@ namespace BaronFan
                     }
                     if (!_emergency)
                     {
-                        int want = mode == FanMode.Manual ? _cfg.ManualPercent : _cfg.Evaluate(temp, MinPercent);
-                        want = Math.Max(MinPercent, Math.Min(MaxPercent, want));
-                        // hoch sofort, runter sanft (2 % je Sekunde) – kein hörbares Pumpen
-                        if (mode == FanMode.Curve && _smoothed >= 0 && want < _smoothed) want = Math.Max(want, _smoothed - 2);
-                        _smoothed = want;
+                        int want;
+                        if (mode == FanMode.Manual)
+                        {
+                            want = Math.Max(MinPercent, Math.Min(MaxPercent, _cfg.ManualPercent));
+                            _smoothed = want;
+                        }
+                        else want = CurveTargetLocked(pct, now, dt);
                         target = want;
                     }
                     if (target >= 0) WriteLocked(target);
                 }
 
+                // Diagnose nur, solange BaronFan selbst regelt (kein Notfall) – reines Mitschreiben vorhandener Werte
+                if (_controlled && !_emergency && (mode == FanMode.Curve || mode == FanMode.Manual)) DiagSample(mode, temp, pct, rpm, now);
+                else ResetDiag();
+
                 GpuFanTelemetry t = new GpuFanTelemetry();
                 t.Temp = temp;
                 t.Percent = pct;
                 t.Rpm = rpm;
+                t.RpmShown = AverageRpm(rpm);
                 t.Mode = mode;
                 t.Controlled = _controlled;
                 t.Emergency = _emergency;
@@ -425,6 +468,103 @@ namespace BaronFan
             }
             Action<bool> h = EmergencyChanged;
             if (h != null && (raiseOn || raiseOff)) { try { h(raiseOn); } catch { } }
+        }
+
+        /// <summary>
+        /// Sollwert der Kennlinie, geglättet wie bei den Gehäuselüftern (FanEngine): geglättete Temperatur, Hysterese nur
+        /// beim Abkühlen, bei „Ruhige Regelung“ Totband + Mindesthaltezeit, dann Rampe (hoch doppelt so schnell wie runter).
+        /// Ergebnis immer in [MinPercent, MaxPercent]; der Notfall ab 85 °C wird vorher und unabhängig davon geprüft.
+        /// </summary>
+        private int CurveTargetLocked(int[] pct, DateTime now, double dt)
+        {
+            int t0 = (int)Math.Round(_tempEma);
+            if (_lastEffTemp < 0 || t0 > _lastEffTemp || _lastEffTemp - t0 >= Math.Max(1, _cfg.HysteresisC)) _lastEffTemp = t0;
+            int raw = Math.Max(MinPercent, Math.Min(MaxPercent, _cfg.Evaluate(_lastEffTemp, MinPercent)));
+            int desired = raw;
+            if (QuietMode)
+            {
+                if (_held < 0) { _held = raw; _heldSince = now; }
+                else
+                {
+                    int diff = raw - _held;
+                    bool bigUp = diff >= 15; // deutlicher Anstieg: sofort reagieren
+                    bool holdOver = (now - _heldSince).TotalSeconds >= QuietHoldSeconds;
+                    if (bigUp || (Math.Abs(diff) >= QuietDeadBandPercent && holdOver)) { _held = raw; _heldSince = now; }
+                }
+                desired = _held;
+            }
+            // Beim Übernehmen vom Treiber dort weitermachen, wo er gerade steht – kein Drehzahlsprung
+            if (_smoothed < 0)
+                _smoothed = pct.Length > 0 && pct[0] >= 0 ? Math.Max(MinPercent, Math.Min(MaxPercent, pct[0])) : desired;
+            double step = Math.Max(1, _cfg.RampPercent) * dt;
+            bool fastUp = !QuietMode || desired - _smoothed >= 15;
+            if (desired > _smoothed) _smoothed = Math.Min(desired, _smoothed + step * (fastUp ? 2 : 1));
+            else if (desired < _smoothed) _smoothed = Math.Max(desired, _smoothed - step);
+            return Math.Max(MinPercent, Math.Min(MaxPercent, (int)Math.Round(_smoothed)));
+        }
+
+        /// <summary>Anzeige-Mittelwert je Lüfter über die letzten RpmAvgSamples gültigen Messungen (-1 = kein Wert).</summary>
+        private int[] AverageRpm(int[] rpm)
+        {
+            int[] avg = new int[rpm.Length];
+            for (int i = 0; i < rpm.Length; i++)
+            {
+                if (i >= _rpmHist.Length) { avg[i] = rpm[i]; continue; }
+                if (_rpmHist[i] == null) _rpmHist[i] = new List<int>();
+                List<int> h = _rpmHist[i];
+                if (rpm[i] < 0) { h.Clear(); avg[i] = -1; continue; }
+                h.Add(rpm[i]);
+                while (h.Count > RpmAvgSamples) h.RemoveAt(0);
+                long sum = 0;
+                foreach (int v in h) sum += v;
+                avg[i] = (int)Math.Round(sum / (double)h.Count);
+            }
+            return avg;
+        }
+
+        private void ResetDiag()
+        {
+            _diagSince = DateTime.MinValue;
+            _diagWindowStart = DateTime.MinValue;
+        }
+
+        private void StartDiagWindow(DateTime now)
+        {
+            _diagWindowStart = now;
+            _dPctMin = _dRpmMin = _dTempMin = _dTargetMin = int.MaxValue;
+            _dPctMax = _dRpmMax = _dTempMax = _dTargetMax = -1;
+            _dWrites = 0;
+            _dChanges = 0;
+        }
+
+        /// <summary>Sammelt Sollwert, Ist-% , U/min und Temperatur und schreibt je Abschnitt eine Logzeile:
+        /// alle 30 s in den ersten 10 min nach Übernahme/Änderung, danach alle 5 min.</summary>
+        private void DiagSample(FanMode mode, int temp, int[] pct, int[] rpm, DateTime now)
+        {
+            if (_diagSince == DateTime.MinValue) _diagSince = now;
+            if (_diagWindowStart == DateTime.MinValue) StartDiagWindow(now);
+            int p = pct.Length > 0 ? pct[0] : -1, r = rpm.Length > 0 ? rpm[0] : -1;
+            if (p >= 0) { _dPctMin = Math.Min(_dPctMin, p); _dPctMax = Math.Max(_dPctMax, p); }
+            if (r >= 0) { _dRpmMin = Math.Min(_dRpmMin, r); _dRpmMax = Math.Max(_dRpmMax, r); }
+            if (temp > 0) { _dTempMin = Math.Min(_dTempMin, temp); _dTempMax = Math.Max(_dTempMax, temp); }
+            if (_lastWritten >= 0) { _dTargetMin = Math.Min(_dTargetMin, _lastWritten); _dTargetMax = Math.Max(_dTargetMax, _lastWritten); }
+            double period = (now - _diagSince).TotalMinutes < 10 ? 30 : 300;
+            double secs = (now - _diagWindowStart).TotalSeconds;
+            if (secs < period) return;
+            System.Globalization.CultureInfo ci = System.Globalization.CultureInfo.InvariantCulture;
+            Log.Info(string.Format(ci,
+                "GPU-Lüfter-Diagnose ({0:0} s, {1}): Sollwert {2} ({3} Schreibbefehle, davon {4} Wertwechsel), Ist {5}, {6}, GPU {7}{8}",
+                secs, mode == FanMode.Curve ? "Kennlinie" : "Fest",
+                Span(_dTargetMin, _dTargetMax, " %"), _dWrites, _dChanges,
+                Span(_dPctMin, _dPctMax, " %"), Span(_dRpmMin, _dRpmMax, " U/min"), Span(_dTempMin, _dTempMax, " °C"),
+                mode == FanMode.Curve && _tempEma > 0 ? string.Format(ci, " (geglättet {0:0.0} °C)", _tempEma) : ""));
+            StartDiagWindow(now);
+        }
+
+        private static string Span(int min, int max, string unit)
+        {
+            if (max < 0) return "–";
+            return (min == max ? min.ToString() : min + "–" + max) + unit;
         }
 
         private int ReadTemp()
@@ -452,7 +592,8 @@ namespace BaronFan
             _controlled = true; // auch bei Teilerfolg: Rückgabe ist nötig
             if (ok)
             {
-                if (_lastWritten != percent) Log.Info("GPU-Lüfter: " + percent + " %.");
+                _dWrites++; // nur Diagnose-Zähler
+                if (_lastWritten != percent) { _dChanges++; Log.Info("GPU-Lüfter: " + percent + " %."); }
                 _lastWritten = percent;
                 _lastWrite = DateTime.UtcNow;
                 _writeErrors = 0;

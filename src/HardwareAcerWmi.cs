@@ -116,10 +116,32 @@ namespace BaronFan
 
         private bool Invoke(string method, object input, object reserved, out ulong output)
         {
+            return Invoke(method, input, reserved, 1000, out output);
+        }
+
+        /// <summary>Dauer des letzten Firmware-Aufrufs in ms (0 = nicht ausgeführt). Nur unter _sync gültig.</summary>
+        private int _lastCallMs;
+
+        /// <summary>
+        /// Jeder Acer-WMI-Aufruf – auch für das Licht – ist ein Firmware-/SMI-Aufruf und läuft deshalb nie gleichzeitig mit
+        /// unseren Port-Zugriffen auf den Lüfterchip (HwGate). Reihenfolge wie überall: erst _sync, dann HwGate.
+        /// gateMs = höchste Wartezeit auf HwGate; ist der Chip so lange belegt, entfällt der Aufruf (Aufrufer wiederholt).
+        /// </summary>
+        private bool Invoke(string method, object input, object reserved, int gateMs, out ulong output)
+        {
             output = 0;
             if (_obj == null) return false;
             lock (_sync)
             {
+                _lastCallMs = 0;
+                if (_obj == null) return false;
+                if (!Monitor.TryEnter(HwGate.Sync, gateMs))
+                {
+                    LastError = method + ": " + L.T("wmi.err.chipBusy");
+                    return false;
+                }
+                int start = Environment.TickCount;
+                HwGate.WmiBegin(method);
                 try
                 {
                     ManagementBaseObject inParams = _obj.GetMethodParameters(method);
@@ -137,6 +159,12 @@ namespace BaronFan
                     LastError = method + ": " + ex.Message;
                     return false;
                 }
+                finally
+                {
+                    _lastCallMs = Math.Max(1, Environment.TickCount - start);
+                    HwGate.WmiEnd();
+                    Monitor.Exit(HwGate.Sync);
+                }
             }
         }
 
@@ -144,19 +172,34 @@ namespace BaronFan
 
         private DateTime _lastSlowLog = DateTime.MinValue;
 
+        /// <summary>Dauer der letzten Sensorabfrage in ms (0, wenn sie wegen belegtem Chip ausgelassen wurde).</summary>
+        public int LastSensorMs { get; private set; }
+
         public bool TryReadSensor(int sensorId, out int value)
         {
             value = -1;
             ulong raw;
             // Nie gleichzeitig mit unseren eigenen Port-Zugriffen auf den Lüfterchip (ACPI liest die Drehzahlen
             // vermutlich vom selben Chip). Ist der Chip gerade belegt, diese Abfrage auslassen – der nächste Takt holt sie nach.
-            if (!System.Threading.Monitor.TryEnter(HwGate.Sync, 300)) return false;
+            LastSensorMs = 0;
+            if (_obj == null) return false;
+            // Reihenfolge: erst die WMI-Sperre (_sync, max. 1 s), dann in Invoke HwGate (max. 300 ms). So hält dieser Thread
+            // HwGate nie, während er auf einen laufenden LED-Aufruf wartet – Regelschleife/Halte-Wächter würden sonst warten.
+            // (Kein Pfad nimmt HwGate und danach _sync – die Reihenfolge _sync -> HwGate ist verklemmungsfrei.)
+            if (!Monitor.TryEnter(_sync, 1000)) return false;
             bool ok;
-            int start = Environment.TickCount;
-            HwGate.WmiBegin();
-            try { ok = Invoke("GetGamingSysInfo", (uint)((sensorId << 8) | 0x01), false, out raw); }
-            finally { HwGate.WmiEnd(); System.Threading.Monitor.Exit(HwGate.Sync); }
-            int ms = Environment.TickCount - start;
+            int ms;
+            try
+            {
+                ok = Invoke("GetGamingSysInfo", (uint)((sensorId << 8) | 0x01), null, 300, out raw);
+                ms = _lastCallMs;
+            }
+            finally { Monitor.Exit(_sync); }
+            if (ms == 0) return false; // Chip gerade belegt – Abfrage ausgelassen, der nächste Takt holt sie nach
+            // Über 2 min: Der PC war während des Aufrufs im Standby (die Tick-Zählung läuft dort weiter) – kein langsamer
+            // Aufruf. Gemessen am PO3-655: „dauerte 20749547 ms“ nach 5,8 h Standby.
+            if (ms > 120000) ms = 0;
+            LastSensorMs = ms;
             if (ms > 1000 && (DateTime.UtcNow - _lastSlowLog).TotalSeconds > 60)
             {
                 _lastSlowLog = DateTime.UtcNow;
@@ -260,8 +303,11 @@ namespace BaronFan
             bool off = fx.Effect == LightEffect.Off;
             int mode = off ? 0x00 : (int)fx.Effect;
             EffectInfo info = EffectInfo.Get(fx.Effect);
-            System.Drawing.Color c = off ? System.Drawing.Color.Black : fx.GetColor();
-            int brightness = off ? 0 : Math.Max(1, Math.Min(100, fx.Brightness));
+            // Helligkeit steckt in der Farbe (Farbe × Helligkeit): Das Helligkeits-Byte ignoriert die Firmware des PO3-655
+            // (Rücklesen meldet immer 16, der Regler hatte keine Wirkung). Byte 5 bleibt 100, damit Modelle, die es doch
+            // auswerten, nicht doppelt abdunkeln.
+            System.Drawing.Color c = off ? System.Drawing.Color.Black : fx.OutputColor();
+            int brightness = off ? 0 : 100;
             int speed = Math.Max(0, Math.Min(9, fx.Speed));
             int duration = Math.Max(0, Math.Min(9, fx.Duration));
             // Zufallsfarben auch je Zone (globale Effekte werden jetzt zusätzlich in jede Zone geschrieben)
@@ -333,7 +379,7 @@ namespace BaronFan
             {
                 LedColorReadback c;
                 if (!TryGetColor(area, out c)) { detail = L.T("wmi.detail.colorUnreadable"); return false; }
-                System.Drawing.Color want = off ? System.Drawing.Color.Black : fx.GetColor();
+                System.Drawing.Color want = off ? System.Drawing.Color.Black : fx.OutputColor();
                 if (c.R != want.R || c.G != want.G || c.B != want.B)
                 {
                     detail = L.F("wmi.detail.color", string.Format(CultureInfo.InvariantCulture, "#{0:X2}{1:X2}{2:X2}", c.R, c.G, c.B));

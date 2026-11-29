@@ -135,6 +135,160 @@ namespace BaronFan
     }
 
     /// <summary>
+    /// Schnellwahl der gespeicherten Lichtprofile unter der Gehäusevorschau: je Profil eine Karte mit den Farben der Zonen
+    /// und dem Effekt. Ein Klick lädt das Profil (wie die Auswahlliste oben). Nur Anzeige aus den Profildateien –
+    /// keine Abfrage der Hardware.
+    /// </summary>
+    public sealed class ProfileStrip : Control
+    {
+        private List<LightingConfig> _profiles = new List<LightingConfig>();
+        private string _active = "";
+        private int _hover = -1;
+        public int Columns = 2;
+        public event Action<string> ProfileClicked;
+
+        public ProfileStrip()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+            Font = Theme.Body;
+        }
+
+        public static int CardHeight { get { return Theme.S(48); } }
+        public static int Gap { get { return Theme.S(8); } }
+
+        public int Count { get { return _profiles.Count; } }
+
+        /// <summary>Höhe für n Zeilen.</summary>
+        public static int HeightForRows(int rows) { return rows <= 0 ? 0 : rows * CardHeight + (rows - 1) * Gap; }
+
+        public void SetProfiles(List<LightingConfig> list, string active)
+        {
+            _profiles = list ?? new List<LightingConfig>();
+            _active = active ?? "";
+            Invalidate();
+        }
+
+        private Rectangle CardRect(int i)
+        {
+            int cols = Math.Max(1, Columns);
+            int w = (Width - Gap * (cols - 1)) / cols;
+            return new Rectangle((i % cols) * (w + Gap), (i / cols) * (CardHeight + Gap), w, CardHeight);
+        }
+
+        private int HitTest(Point p)
+        {
+            for (int i = 0; i < _profiles.Count; i++)
+            {
+                Rectangle r = CardRect(i);
+                if (r.Bottom > Height) break; // nur ganz sichtbare Karten
+                if (r.Contains(p)) return i;
+            }
+            return -1;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int h = HitTest(e.Location);
+            if (h != _hover) { _hover = h; Cursor = h >= 0 && Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hover >= 0) { _hover = -1; Invalidate(); }
+        }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            base.OnMouseClick(e);
+            int i = e.Button == MouseButtons.Left && Enabled ? HitTest(e.Location) : -1;
+            Action<string> h = ProfileClicked;
+            if (i >= 0 && h != null) h(_profiles[i].Name);
+        }
+
+        protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+
+        private static readonly Color[] RandomColors = new Color[]
+        {
+            Color.FromArgb(240, 82, 82), Color.FromArgb(251, 191, 36), Color.FromArgb(52, 211, 153), Color.FromArgb(96, 165, 250), Color.FromArgb(167, 139, 250)
+        };
+
+        /// <summary>Kurzbeschreibung: Effekt (gesamt) bzw. „je Zone“, „Licht aus“.</summary>
+        private static string Describe(LightingConfig c)
+        {
+            if (c.LightsOff) return L.T("led.off");
+            if (c.GlobalMode) return EffectInfo.Get(c.Global.Effect).Name + (c.Global.RandomColor && EffectInfo.Get(c.Global.Effect).AllowsRandom ? " · " + L.T("led.random") : "");
+            return L.T("led.quick.perZone");
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : Theme.Surface);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            TextFormatFlags f = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis;
+            for (int i = 0; i < _profiles.Count; i++)
+            {
+                Rectangle r = CardRect(i);
+                if (r.Bottom > Height) break;
+                LightingConfig c = _profiles[i];
+                bool active = string.Equals(c.Name, _active, StringComparison.CurrentCultureIgnoreCase);
+                bool hover = i == _hover && Enabled;
+                RectangleF rf = new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1.5f, r.Height - 1.5f);
+                using (GraphicsPath p = Theme.RoundRect(rf, Theme.Sf(9)))
+                using (SolidBrush b = new SolidBrush(active ? Theme.AccentDim : hover ? Theme.SurfaceHover : Theme.Surface2))
+                using (Pen pen = new Pen(active ? Theme.Accent : Theme.Border, active ? Theme.Sf(1.6f) : 1f))
+                {
+                    g.FillPath(b, p);
+                    g.DrawPath(pen, p);
+                }
+
+                // Farbstreifen: je Zone ein Feld in ihrer Farbe (zufällige/farblose Effekte als Verlauf, aus = dunkel)
+                int n = LightZones.Count;
+                int sw = Theme.S(10), sh = Theme.S(26), sg = Theme.S(3);
+                int sx = r.X + Theme.S(12), sy = r.Y + (r.Height - sh) / 2;
+                for (int z = 0; z < n; z++)
+                {
+                    RectangleF cell = new RectangleF(sx + z * (sw + sg), sy, sw, sh);
+                    ZoneEffect fx = c.LightsOff ? null : c.EffectiveFor(z);
+                    EffectInfo info = EffectInfo.Get(fx == null ? LightEffect.Off : fx.Effect);
+                    bool off = fx == null || info.Effect == LightEffect.Off;
+                    bool random = !off && (!info.HasColor || (c.GlobalMode && fx.RandomColor && info.AllowsRandom));
+                    if (off)
+                        using (SolidBrush b = new SolidBrush(Theme.Bg)) g.FillRectangle(b, cell);
+                    else if (random)
+                        using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(cell.X, cell.Y - 1, cell.Width, cell.Height + 2), RandomColors[0], RandomColors[4], 90f))
+                        {
+                            ColorBlend cb = new ColorBlend();
+                            cb.Colors = RandomColors;
+                            cb.Positions = new float[] { 0f, 0.25f, 0.5f, 0.75f, 1f };
+                            b.InterpolationColors = cb;
+                            g.FillRectangle(b, cell);
+                        }
+                    else
+                    {
+                        Color col = fx.GetColor();
+                        if (!Enabled) col = Color.FromArgb(90, col);
+                        using (SolidBrush b = new SolidBrush(col)) g.FillRectangle(b, cell);
+                    }
+                    using (Pen pen = new Pen(Color.FromArgb(60, 0, 0, 0))) g.DrawRectangle(pen, cell.X, cell.Y, cell.Width, cell.Height);
+                }
+
+                int tx = sx + n * (sw + sg) + Theme.S(8);
+                int tw = Math.Max(0, r.Right - tx - Theme.S(10));
+                Size nameSz = TextRenderer.MeasureText(g, "Ag", Theme.Body, Size.Empty, TextFormatFlags.NoPadding);
+                Size subSz = TextRenderer.MeasureText(g, "Ag", Theme.Tiny, Size.Empty, TextFormatFlags.NoPadding);
+                int ty = r.Y + (r.Height - nameSz.Height - subSz.Height - Theme.S(2)) / 2;
+                TextRenderer.DrawText(g, L.ProfileName(c.Name), Theme.Body, new Rectangle(tx, ty, tw, nameSz.Height),
+                    !Enabled ? Theme.Faint : active ? Color.White : Theme.Text, f);
+                TextRenderer.DrawText(g, Describe(c), Theme.Tiny, new Rectangle(tx, ty + nameSz.Height + Theme.S(2), tw, subSz.Height),
+                    active ? Theme.Accent : Theme.Faint, f);
+            }
+        }
+    }
+
+    /// <summary>
     /// Beleuchtung im Stil von PredatorSense v4: links das Gehäuse mit den Zonen, rechts Effekt-Kacheln, Farben und
     /// nur die Regler, die der gewählte Effekt tatsächlich hat. Seltenes steckt im „⋯“-Menü.
     /// </summary>
@@ -170,6 +324,8 @@ namespace BaronFan
         private readonly Button _pSave, _more;
         private readonly ContextMenuStrip _moreMenu;
         private readonly Label _status;
+        private readonly ProfileStrip _quick;
+        private readonly Label _quickCaption;
 
         public LightingPage(AppCore core, MainForm shell) : base(core, shell)
         {
@@ -231,19 +387,22 @@ namespace BaronFan
             _preview.ZoneClicked += OnZoneClicked;
             _previewHint = Theme.Label("", Theme.Small, Theme.Muted);
             _previewHint.MaximumSize = new Size(Theme.S(350), 0);
+            // Firmware-Rückmeldung steht rechts unter der Zonenübersicht (Platz nach Sprache und Zonenzahl)
             _readbackLabel = Theme.Label("", Theme.Tiny, Theme.Faint);
             _readbackLabel.MaximumSize = new Size(Theme.S(350), 0);
+            _readbackLabel.Margin = new Padding(Theme.S(8), Theme.S(4), 0, Theme.S(6));
+            // Unter dem Gehäuse: Schnellwahl der Lichtprofile (Farben je Zone + Effekt, ein Klick lädt das Profil).
+            // Ersetzt die frühere Zonenliste, die nur wiederholte, was das Bild schon zeigt.
+            _quickCaption = Theme.Label(L.T("led.quick"), Theme.Caption, Theme.Accent);
+            _quick = new ProfileStrip();
+            _quick.ProfileClicked += delegate(string name) { LoadProfileByName(name); };
+            _tips.SetToolTip(_quick, L.T("led.quick.tip"));
             left.Controls.Add(_preview);
+            left.Controls.Add(_quickCaption);
+            left.Controls.Add(_quick);
             left.Controls.Add(_previewHint);
-            left.Controls.Add(_readbackLabel);
-            left.Resize += delegate
-            {
-                _preview.Bounds = new Rectangle(Theme.S(10), Theme.S(36), left.Width - Theme.S(20), left.Height - Theme.S(36) - Theme.S(76));
-                _previewHint.MaximumSize = new Size(left.Width - Theme.S(32), 0);
-                _readbackLabel.MaximumSize = new Size(left.Width - Theme.S(32), 0);
-                _previewHint.Location = new Point(Theme.S(18), left.Height - Theme.S(68));
-                _readbackLabel.Location = new Point(Theme.S(18), left.Height - Theme.S(40));
-            };
+            _leftCard = left;
+            left.Resize += delegate { LayoutLeft(); };
 
             Panel gap = new Panel();
             gap.Dock = DockStyle.Left;
@@ -253,6 +412,7 @@ namespace BaronFan
             // ---------- rechts: Steuerung (senkrechter Fluss, ausgeblendete Zeilen rücken nach) ----------
             Card right = new Card();
             right.Dock = DockStyle.Fill;
+            right.Caption = L.T("led.card.control");
             _flow = new FlowLayoutPanel();
             _flow.FlowDirection = FlowDirection.TopDown;
             _flow.WrapContents = false;
@@ -266,7 +426,7 @@ namespace BaronFan
             _flow.Resize += delegate { FitToWidth(); };
             _flow.BackColor = Theme.Surface;
             right.Controls.Add(_flow);
-            right.Resize += delegate { _flow.Bounds = new Rectangle(Theme.S(10), Theme.S(10), right.Width - Theme.S(20), right.Height - Theme.S(20)); };
+            right.Resize += delegate { _flow.Bounds = new Rectangle(Theme.S(10), Theme.S(36), right.Width - Theme.S(20), right.Height - Theme.S(46)); };
 
             _modeSwitch = new Segmented();
             _modeSwitch.Items = new string[] { L.T("led.mode.global"), L.T("led.mode.zones") };
@@ -418,6 +578,7 @@ namespace BaronFan
             _status.MaximumSize = new Size(Theme.S(460), 0);
             _status.Margin = new Padding(Theme.S(8), Theme.S(10), 0, 0);
             _flow.Controls.Add(_status);
+            _flow.Controls.Add(_readbackLabel);
 
             Controls.Add(right);
             Controls.Add(gap);
@@ -433,6 +594,36 @@ namespace BaronFan
 
             RefreshProfileList();
             SyncControls();
+        }
+
+        private Card _leftCard;
+
+        /// <summary>
+        /// Linke Karte: Gehäusebild so hoch, wie es bei dieser Breite braucht; darunter die Profil-Schnellwahl mit so vielen
+        /// Zeilen, wie Platz ist (mindestens 160 px fürs Bild). Bild + Schnellwahl zusammen mittig im freien Raum.
+        /// </summary>
+        private void LayoutLeft()
+        {
+            Card left = _leftCard;
+            if (left == null) return;
+            int top = Theme.S(36), bottom = left.Height - Theme.S(52);
+            int listW = Math.Max(Theme.S(160), left.Width - Theme.S(36));
+            _quick.Columns = listW >= Theme.S(400) ? 2 : 1;
+            int capH = _quickCaption.PreferredHeight + Theme.S(8), gapH = Theme.S(18);
+            int previewW = left.Width - Theme.S(20);
+            int minPreview = Theme.S(160);
+            int rows = (_quick.Count + _quick.Columns - 1) / _quick.Columns;
+            while (rows > 0 && bottom - top - minPreview - gapH - capH - ProfileStrip.HeightForRows(rows) < 0) rows--;
+            int listH = rows > 0 ? gapH + capH + ProfileStrip.HeightForRows(rows) : 0;
+            int previewH = Math.Max(minPreview, Math.Min(CasePreview.PreferredHeightFor(previewW), bottom - top - listH));
+            int y = top + Math.Max(0, (bottom - top - previewH - listH) / 2);
+            _preview.Bounds = new Rectangle(Theme.S(10), y, previewW, previewH);
+            _quickCaption.Visible = _quick.Visible = rows > 0;
+            y = _preview.Bottom + gapH;
+            _quickCaption.Location = new Point(Theme.S(18), y);
+            _quick.Bounds = new Rectangle(Theme.S(18), y + capH, listW, ProfileStrip.HeightForRows(rows));
+            _previewHint.MaximumSize = new Size(left.Width - Theme.S(32), 0);
+            _previewHint.Location = new Point(Theme.S(18), left.Height - Theme.S(44));
         }
 
         private Label Caption(string text)
@@ -543,7 +734,17 @@ namespace BaronFan
 
         private void OnTileClicked(EffectInfo info)
         {
-            ForEachTarget(delegate(ZoneEffect fx) { fx.Effect = info.Effect; });
+            ForEachTarget(delegate(ZoneEffect fx)
+            {
+                // Von „Statisch“/„Aus“ (ohne Tempo) auf einen bewegten Effekt: langsam beginnen (Tempo/Dauer 1),
+                // statt ein altes, verstecktes Tempo zu übernehmen. Zwischen bewegten Effekten bleibt das Tempo.
+                if (!EffectInfo.Get(fx.Effect).HasSpeed && info.HasSpeed)
+                {
+                    fx.Speed = ZoneEffect.SlowSpeed;
+                    fx.Duration = ZoneEffect.SlowDuration;
+                }
+                fx.Effect = info.Effect;
+            });
             _cfg.LightsOff = false;
             OnConfigEdited(true);
         }
@@ -660,6 +861,7 @@ namespace BaronFan
             int lines = (swatchCount + perLine - 1) / perLine;
             _swatches.Size = new Size(perLine * SwatchStepX, Math.Max(1, lines) * SwatchStepY);
             _status.MaximumSize = new Size(avail - Theme.S(10), 0);
+            _readbackLabel.MaximumSize = new Size(avail - Theme.S(10), 0);
             _zoneRow.Width = avail;
             // Zonenknöpfe ebenfalls umbrechen lassen; Höhe folgt der tatsächlichen Zeilenzahl
             _zoneRow.Height = Math.Max(Theme.S(36), _zoneBar.GetPreferredSize(new Size(avail, 0)).Height);
@@ -693,9 +895,12 @@ namespace BaronFan
                 t.Enabled = !off;
             }
 
-            bool colorOn = info.HasColor && !off && !(global && fx.RandomColor && info.AllowsRandom);
-            _colorCaption.Visible = info.HasColor && !off;
-            _swatches.Visible = info.HasColor && !off;
+            // PO3-Welle läuft immer mit Zufallsfarben (einfarbig = nur Pulsieren) -> keine Farbauswahl, kein Haken
+            bool waveRandom = global && info.Effect == LightEffect.Wave && EffectInfo.WaveAlwaysRandom;
+            bool randomOn = global && fx.RandomColor && info.AllowsRandom;
+            bool colorOn = info.HasColor && !off && !randomOn;
+            _colorCaption.Visible = info.HasColor && !off && !waveRandom;
+            _swatches.Visible = info.HasColor && !off && !waveRandom;
             foreach (ColorSwatch sw in _swatchControls)
             {
                 sw.Selected = string.Equals(ColorUtil.ToHex(sw.SwatchColor), fx.Color, StringComparison.OrdinalIgnoreCase);
@@ -709,12 +914,14 @@ namespace BaronFan
             _customSwatch.Enabled = colorOn;
             _tips.SetToolTip(_customSwatch, custom ? L.F("led.custom.current", fx.Color) : L.T("led.custom.pick"));
 
-            _random.Visible = global && info.AllowsRandom && !off;
+            _random.Visible = global && info.AllowsRandom && !off && !waveRandom;
             _random.Checked = global && fx.RandomColor;
 
             _brightness.SetSilently(fx.Brightness);
             _brightnessValue.Text = fx.Brightness + " %";
-            _brightnessRow.Visible = !off && info.Effect != LightEffect.Off;
+            // Helligkeit wirkt über die Farbe (die Firmware ignoriert ihr Helligkeits-Byte) – bei Regenbogen und
+            // Zufallsfarben wählt die Firmware die Farben selbst, dort gibt es deshalb keinen Regler.
+            _brightnessRow.Visible = !off && info.Effect != LightEffect.Off && info.HasColor && !randomOn;
             _speed.SetSilently(fx.Speed);
             _speedValue.Text = fx.Speed.ToString(CultureInfo.CurrentCulture);
             _speedRow.Visible = info.HasSpeed && !off;
@@ -741,7 +948,11 @@ namespace BaronFan
         {
             _sync = true;
             _profiles.Items.Clear();
-            foreach (LightingConfig c in Core.LightingProfiles.LoadAll()) _profiles.Items.Add(new ProfileItem(c.Name));
+            List<LightingConfig> all = Core.LightingProfiles.LoadAll();
+            foreach (LightingConfig c in all) _profiles.Items.Add(new ProfileItem(c.Name));
+            int before = _quick.Count;
+            _quick.SetProfiles(all, Core.Settings.ActiveLightingProfile);
+            if (_quick.Count != before) LayoutLeft();
             int idx = -1;
             for (int i = 0; i < _profiles.Items.Count; i++)
                 if (string.Equals(((ProfileItem)_profiles.Items[i]).Name, Core.Settings.ActiveLightingProfile, StringComparison.CurrentCultureIgnoreCase)) idx = i;
@@ -902,7 +1113,7 @@ namespace BaronFan
 
         public override void OnActivated()
         {
-            _preview.Animate = true;
+            _preview.Animate = false; // ruhige Vorschau (kein eigener, asynchroner Takt) – kein Dauer-Neuzeichnen nötig
             Core.Lighting.RequestReadback();
         }
 

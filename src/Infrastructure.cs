@@ -15,7 +15,7 @@ namespace BaronFan
     {
         public const string Title = "BaronFan";
         public const string Publisher = "BaronLabs";
-        public const string Version = "1.1.2";
+        public const string Version = "1.1.3";
         public static string Tagline { get { return L.T("app.tagline"); } }
 
         /// <summary>Projektseite (GitHub). Zentral hier ändern.</summary>

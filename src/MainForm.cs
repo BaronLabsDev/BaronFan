@@ -48,7 +48,7 @@ namespace BaronFan
 
         private Panel _sidebar, _main, _header, _pageHost, _statusBar;
         private Label _title, _subtitle, _status, _statusRight;
-        private Label _sideCpu, _sideGpu, _sideFans;
+        private LiveSummary _side;
         private Chip _chipFans, _chipLed;
         private readonly List<NavButton> _nav = new List<NavButton>();
         private readonly List<PageBase> _pages = new List<PageBase>();
@@ -181,6 +181,7 @@ namespace BaronFan
 
         private void OnCompatScanned(CompatScanResult r, bool automatic)
         {
+            if (_exiting) return;
             if (r == null) { ShowStatus(L.T("main.scan.failed"), Theme.Warn); return; }
             _lastScan = r;
             _lastTest = null;
@@ -220,6 +221,7 @@ namespace BaronFan
 
         private void OnFanTestDone(CompatScanResult r)
         {
+            if (_exiting) return; // beim Beenden abgebrochen: keine Dialoge, nichts freischalten
             if (r == null) { ShowStatus(L.T("main.test.failed"), Theme.Warn); return; }
             _lastTest = r;
             if (r.Responding > 0 && !r.TestAborted)
@@ -341,15 +343,11 @@ namespace BaronFan
             live.Size = new Size(_sidebar.Width - Theme.S(24), Theme.S(124));
             live.Location = new Point(Theme.S(12), _sidebar.Height - live.Height - Theme.S(12));
             live.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
-            _sideCpu = Theme.Label("CPU  –", Theme.H2, Theme.CpuColor);
-            _sideCpu.Location = new Point(Theme.S(16), Theme.S(36));
-            _sideGpu = Theme.Label("GPU  –", Theme.H2, Theme.GpuColor);
-            _sideGpu.Location = new Point(Theme.S(16), Theme.S(60));
-            _sideFans = Theme.Label("–", Theme.Display, Theme.Live);
-            _sideFans.Location = new Point(Theme.S(16), Theme.S(90));
-            live.Controls.Add(_sideCpu);
-            live.Controls.Add(_sideGpu);
-            live.Controls.Add(_sideFans);
+            // Inhalt: CPU/GPU mit Temperatur + Drehzahl ihres Lüfters, darunter groß die beiden Gehäuselüfter
+            _side = new LiveSummary();
+            _side.BackColor = Theme.Surface;
+            _side.Bounds = new Rectangle(Theme.S(16), Theme.S(32), live.Width - Theme.S(30), live.Height - Theme.S(38));
+            live.Controls.Add(_side);
             _sidebar.Controls.Add(live);
             _sidebar.Resize += delegate { live.Top = _sidebar.Height - live.Height - Theme.S(12); };
 
@@ -751,6 +749,9 @@ namespace BaronFan
             base.OnFormClosing(e);
         }
 
+        /// <summary>BaronFan wird gerade beendet (keine Dialoge mehr öffnen).</summary>
+        public bool Exiting { get { return _exiting; } }
+
         public void ExitApplication()
         {
             if (_exiting) return;
@@ -767,6 +768,9 @@ namespace BaronFan
             Hide();
             if (_tray != null) _tray.Visible = false;
             Application.DoEvents();
+            // Laufender Lüftertest (eigener Chipzugriff, unbekannte Modelle): abbrechen und warten, bis er zurückgegeben hat
+            if (!CompatScanner.AbortFanTest(true, 5000))
+                Log.Warn("Beenden: Lüftertest hat sich nicht innerhalb von 5 s beendet.");
             _core.Fans.Shutdown(true);
         }
 
@@ -821,16 +825,13 @@ namespace BaronFan
             UpdateChips(t);
 
             SensorSnapshot s = t.Sensors;
-            _sideCpu.Text = "CPU  " + (s.CpuTemp > 0 ? s.CpuTemp + " °C" : "–");
-            _sideGpu.Text = "GPU  " + (s.GpuTemp > 0 ? s.GpuTemp + " °C" : "–");
-            _sideFans.Text = t.HardwareReady
-                ? L.F("unit.rpmN", string.Format("{0} · {1} · {2}", t.Rpm[0], t.Rpm[1], t.Rpm[2]))
-                : (s.CpuFanRpm > 0 ? L.F("main.side.cpuFan", s.CpuFanRpm) : "–");
+            int cpuShown = s.CpuShown; // Kerntemperatur, falls die CPU sie liefert (sonst Regelwert)
+            UpdateLiveCard(t, cpuShown);
 
             if (_tray != null)
             {
                 string tip = string.Format("CPU {0} · GPU {1} · {2}",
-                    s.CpuTemp > 0 ? s.CpuTemp + "°C" : "–", s.GpuTemp > 0 ? s.GpuTemp + "°C" : "–",
+                    cpuShown > 0 ? cpuShown + "°C" : "–", s.GpuTemp > 0 ? s.GpuTemp + "°C" : "–",
                     t.SafetyActive ? L.T("tray.tip.emergency") : (t.HardwareReady ? L.F("unit.rpmN", t.Rpm[0] + "/" + t.Rpm[1] + "/" + t.Rpm[2]) : L.T("tray.tip.bios")));
                 if (tip.Length > 63) tip = tip.Substring(0, 63);
                 if (_tray.Text != tip) _tray.Text = tip;
@@ -843,6 +844,44 @@ namespace BaronFan
                 _status.Text = t.SafetyActive ? L.F("main.emergencyActive", t.SafetyReason) : L.T("main.ready");
             }
         }
+
+        /// <summary>
+        /// Live-Karte: Lüfter 0 = CPU-Kühler, 1 = Front, 2 = Heck (FanEngine.FanNames). Mit Lüftersteuerung kommen die
+        /// Drehzahlen vom Lüfterchip, sonst (Chip nicht bereit) von der Acer-Firmware wie auf der Monitor-Seite. GPU-Lüfter:
+        /// letzter Wert des GPU-Lüfter-Threads (NVML, 5-s-Mittel für die Anzeige) – kein zusätzlicher Treiberaufruf.
+        /// </summary>
+        private void UpdateLiveCard(FanTelemetry t, int cpuShown)
+        {
+            SensorSnapshot s = t.Sensors;
+            int cpuFan, front, rear;
+            bool frontWarn = false, rearWarn = false;
+            if (t.HardwareReady)
+            {
+                cpuFan = t.Rpm[0]; front = t.Rpm[1]; rear = t.Rpm[2];
+                frontWarn = t.RpmStale[1]; rearWarn = t.RpmStale[2];
+            }
+            else
+            {
+                cpuFan = s.CpuFanRpm > 0 ? s.CpuFanRpm : -1;
+                front = s.SysFan1Rpm > 0 ? s.SysFan1Rpm : -1;
+                rear = s.SysFan2Rpm > 0 ? s.SysFan2Rpm : -1;
+            }
+            string gpuFan = "";
+            if (_core.GpuFan.Caps.CanRead)
+            {
+                GpuFanTelemetry gt = _core.GpuFan.GetTelemetry();
+                int rpm = gt.RpmShown.Length > 0 ? gt.RpmShown[0] : -1;
+                int pct = gt.Percent.Length > 0 ? gt.Percent[0] : -1;
+                gpuFan = rpm >= 0 ? Num(rpm) : pct >= 0 ? pct + " %" : "";
+            }
+            _side.Set(cpuShown > 0 ? cpuShown + " °C" : "–", cpuFan >= 0 ? Num(cpuFan) : "",
+                      s.GpuTemp > 0 ? s.GpuTemp + " °C" : "–", gpuFan,
+                      L.T("chart.legend.front"), front >= 0 ? Num(front) : "–", frontWarn,
+                      L.T("chart.legend.rear"), rear >= 0 ? Num(rear) : "–", rearWarn,
+                      L.T("unit.rpm"));
+        }
+
+        private static string Num(int v) { return v.ToString(System.Globalization.CultureInfo.CurrentCulture); }
 
         private void UpdateChips(FanTelemetry t)
         {

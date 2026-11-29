@@ -9,7 +9,7 @@ namespace BaronFan
 {
     public sealed class MonitorPage : PageBase
     {
-        private readonly StatTile _cpu, _gpu, _sys, _f1, _f2, _f3, _f4;
+        private readonly StatTile _cpu, _gpu, _sys, _ctl, _f1, _f2, _f3, _gpuFan;
         private readonly LiveChart _chart;
         private readonly Segmented _range;
         private int _minCpu = int.MaxValue, _maxCpu = int.MinValue, _minGpu = int.MaxValue, _maxGpu = int.MinValue;
@@ -27,15 +27,17 @@ namespace BaronFan
             tiles.WrapContents = true;
             tiles.BackColor = Theme.Bg;
             tiles.Padding = new Padding(0, Theme.S(4), 0, 0);
-            // Jeder physische Lüfter nur einmal. Chip (ITE) und Acer-Firmware melden dieselben Lüfter:
-            // CPU = Firmware #2, Front = #4, Heck = #5. #7 ist ein vierter Anschluss, den BaronFan nur anzeigt.
+            // Reihe 1: Temperaturen + Regelung, Reihe 2: Lüfter. Jeder physische Lüfter nur einmal (Chip und Acer-Firmware
+            // melden dieselben: CPU = Firmware #2, Front = #4, Heck = #5). Der Netzteil-Lüfter hängt nicht am Lüfterchip und
+            // wird nicht mehr angezeigt; an seiner Stelle der GPU-Lüfter (Werte, die der GPU-Lüfter-Thread ohnehin liest).
             _cpu = Tile(tiles, L.T("mon.tile.cpuTemp"), Theme.CpuColor);
             _gpu = Tile(tiles, L.T("mon.tile.gpuTemp"), Theme.GpuColor);
             _sys = Tile(tiles, L.T("mon.tile.sysTemp"), Theme.SysColor);
+            _ctl = Tile(tiles, L.T("mon.tile.control"), Theme.Accent);
             _f1 = Tile(tiles, L.T("mon.tile.cpuFan"), Theme.FanColors[0]);
             _f2 = Tile(tiles, L.T("mon.tile.frontFan"), Theme.FanColors[1]);
             _f3 = Tile(tiles, L.T("mon.tile.rearFan"), Theme.FanColors[2]);
-            _f4 = Tile(tiles, L.T("mon.tile.psuFan"), Theme.Muted);
+            _gpuFan = Tile(tiles, L.T("mon.tile.gpuFan"), Theme.GpuColor);
             // 4 Kacheln je Reihe, Breite folgt dem Fenster
             Resize += delegate
             {
@@ -49,24 +51,37 @@ namespace BaronFan
             chartCard.Caption = L.T("mon.history");
             _chart = new LiveChart();
             _chart.Minutes = Core.Settings.ChartMinutes;
+            _chart.Selectable = true;
+            _chart.Hidden = Core.Settings.ChartHidden;
             _chart.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            _chart.SeriesChanged += delegate
+            {
+                Core.Settings.ChartHidden = _chart.Hidden;
+                Shell.ScheduleSave();
+            };
+            // kleiner Hinweis neben der Zeitraum-Auswahl (statt Tooltip über dem ganzen Diagramm)
+            Label toggleHint = Theme.Label(L.T("chart.toggle.hint"), Theme.Tiny, Theme.Faint);
+            toggleHint.BackColor = Theme.Surface;
             _range = new Segmented();
-            _range.Items = new string[] { "1 min", "3 min", "10 min" };
-            _range.SetSilently(Core.Settings.ChartMinutes == 1 ? 0 : Core.Settings.ChartMinutes == 10 ? 2 : 1);
+            _range.Items = new string[] { "1 min", "5 min", "15 min" };
+            _range.SetSilently(Core.Settings.ChartMinutes == 1 ? 0 : Core.Settings.ChartMinutes == 15 ? 2 : 1);
             _range.Size = new Size(Theme.S(210), Theme.S(28));
             _range.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _range.SelectedIndexChanged += delegate
             {
-                int m = _range.SelectedIndex == 0 ? 1 : _range.SelectedIndex == 2 ? 10 : 3;
+                int m = _range.SelectedIndex == 0 ? 1 : _range.SelectedIndex == 2 ? 15 : 5;
                 _chart.Minutes = m;
                 Core.Settings.ChartMinutes = m;
                 Shell.ScheduleSave();
             };
             chartCard.Controls.Add(_chart);
             chartCard.Controls.Add(_range);
+            chartCard.Controls.Add(toggleHint);
+            toggleHint.BringToFront();
             chartCard.Resize += delegate
             {
                 _range.Location = new Point(chartCard.Width - _range.Width - Theme.S(14), Theme.S(8));
+                toggleHint.Location = new Point(_range.Left - toggleHint.PreferredWidth - Theme.S(12), _range.Top + (_range.Height - toggleHint.PreferredHeight) / 2);
                 _chart.Bounds = new Rectangle(Theme.S(8), Theme.S(40), chartCard.Width - Theme.S(16), chartCard.Height - Theme.S(48));
             };
 
@@ -89,20 +104,25 @@ namespace BaronFan
         public override void OnTelemetry(FanTelemetry t)
         {
             SensorSnapshot s = t.Sensors;
+            // CPU: Kerntemperatur anzeigen, wenn die CPU sie liefert; der Regelwert (Mainboard-Sensor) steht darunter
+            int cpuShown = s.CpuShown, core = s.CpuCoreNow;
             ChartSample cs = new ChartSample();
-            cs.Cpu = s.CpuTemp; cs.Gpu = s.GpuTemp; cs.Sys = s.SysTemp;
+            cs.Cpu = cpuShown; cs.Gpu = s.GpuTemp; cs.Sys = s.SysTemp;
             cs.R1 = t.HardwareReady ? t.Rpm[0] : s.CpuFanRpm;
             cs.R2 = t.HardwareReady ? t.Rpm[1] : s.SysFan1Rpm;
             cs.R3 = t.HardwareReady ? t.Rpm[2] : s.SysFan2Rpm;
             _chart.Add(cs);
 
-            if (s.CpuTemp > 0) { _minCpu = Math.Min(_minCpu, s.CpuTemp); _maxCpu = Math.Max(_maxCpu, s.CpuTemp); }
+            if (cpuShown > 0) { _minCpu = Math.Min(_minCpu, cpuShown); _maxCpu = Math.Max(_maxCpu, cpuShown); }
             if (s.GpuTemp > 0) { _minGpu = Math.Min(_minGpu, s.GpuTemp); _maxGpu = Math.Max(_maxGpu, s.GpuTemp); }
             if (!Visible) return;
 
-            _cpu.Set(Temp(s.CpuTemp), _maxCpu > 0 ? "min " + _minCpu + " · max " + _maxCpu + " °C" : L.T("mon.src.firmware"));
+            string cpuSub;
+            if (core > 0) cpuSub = L.F("mon.cpu.coreSub", _maxCpu, s.CpuTemp > 0 ? s.CpuTemp.ToString() : "–");
+            else cpuSub = _maxCpu > 0 ? "min " + _minCpu + " · max " + _maxCpu + " °C" : L.T(Core.Sensors.CpuFromMsr ? "mon.src.cpu" : "mon.src.firmware");
+            _cpu.Set(Temp(cpuShown), cpuSub);
             _gpu.Set(Temp(s.GpuTemp), _maxGpu > 0 ? "min " + _minGpu + " · max " + _maxGpu + " °C" : Core.Gpu.Status);
-            _sys.Set(Temp(s.SysTemp), L.T("mon.src.board"));
+            _sys.Set(Temp(s.SysTemp), L.T(Core.Sensors.SysTempPaused ? "mon.pausedFw" : "mon.src.board"));
             int[] firmware = new int[] { s.CpuFanRpm, s.SysFan1Rpm, s.SysFan2Rpm };
             for (int i = 0; i < 3; i++)
             {
@@ -114,7 +134,49 @@ namespace BaronFan
                         t.Modes[i] == FanMode.Auto ? "BIOS" : t.Modes[i] == FanMode.Curve ? L.T("fans.mode.curve") : L.T("fans.mode.manual")));
                 else tile.Set(Rpm(firmware[i]), L.T("mon.firmwareOnly"));
             }
-            _f4.Set(Rpm(s.SysFan3Rpm), L.T("mon.displayOnly"));
+            SetControlTile(t);
+            SetGpuFanTile();
+        }
+
+        private static string ModeShort(FanMode m)
+        {
+            return m == FanMode.Auto ? "BIOS" : m == FanMode.Curve ? L.T("fans.mode.curve") : L.T("fans.mode.manual");
+        }
+
+        /// <summary>Regelung: aktives Lüfterprofil und Modus der drei Lüfter (nur Anzeige aus Einstellungen und Telemetrie).</summary>
+        private void SetControlTile(FanTelemetry t)
+        {
+            if (t.SafetyActive) { _ctl.Set(L.T("mon.ctl.emergency"), t.SafetyReason); return; }
+            if (!t.HardwareReady) { _ctl.Set("BIOS", L.T("mon.ctl.unavailable")); return; }
+            if (t.Suspended) { _ctl.Set("BIOS", L.T("mon.ctl.standby")); return; }
+            string name = Core.Settings.ActiveFanProfile;
+            string value = string.IsNullOrEmpty(name) ? L.T("mon.ctl.custom") : L.ProfileName(name);
+            string modes = t.Modes[0] == t.Modes[1] && t.Modes[1] == t.Modes[2]
+                ? L.F("mon.ctl.allModes", ModeShort(t.Modes[0]))
+                : ModeShort(t.Modes[0]) + " · " + ModeShort(t.Modes[1]) + " · " + ModeShort(t.Modes[2]);
+            if (Core.Settings.QuietMode) modes += " · " + L.T("mon.ctl.quiet");
+            _ctl.Set(value, modes);
+        }
+
+        /// <summary>GPU-Lüfter: letzter Stand des GPU-Lüfter-Threads (kein zusätzlicher Treiberaufruf).</summary>
+        private void SetGpuFanTile()
+        {
+            GpuFanCaps caps = Core.GpuFan.Caps;
+            if (!caps.CanRead)
+            {
+                _gpuFan.Set("–", L.T("gpu.state.noread")); // Grund steht auf der GPU-Seite (Kachel bleibt kurz)
+                return;
+            }
+            GpuFanTelemetry g = Core.GpuFan.GetTelemetry();
+            int rpm = g.RpmShown.Length > 0 ? g.RpmShown[0] : -1; // 5-s-Mittel (nur Anzeige)
+            int pct = g.Percent.Length > 0 ? g.Percent[0] : -1;
+            string value = rpm >= 0 ? Rpm(rpm) : pct >= 0 ? pct + " %" : "–";
+            string state = g.Emergency ? L.F("mon.gpuFan.emergency", GpuFanController.EmergencyC)
+                : g.Suspended ? L.T("mon.ctl.standby")
+                : g.Controlled && g.Mode == FanMode.Manual ? L.T("mon.gpuFan.fixed")
+                : g.Controlled && g.Mode == FanMode.Curve ? L.T("fans.mode.curve")
+                : L.T("mon.gpuFan.driver");
+            _gpuFan.Set(value, rpm >= 0 && pct >= 0 ? pct + " % · " + state : state);
         }
     }
 
@@ -541,6 +603,7 @@ namespace BaronFan
 
         private void CalibrationDone(FanCalibrationResult[] res)
         {
+            if (Shell.Exiting || IsDisposed) return; // beim Beenden abgebrochen: keine Grenzen übernehmen, kein Dialog
             _calibrate.Enabled = Core.Fans.HardwareReady;
             StringBuilder sb = new StringBuilder();
             _sync = true;
@@ -762,6 +825,11 @@ namespace BaronFan
             sb.AppendLine(L.F("report.diag.bios", t.BiosCorrections, Core.Fans.HoldIntervalMs));
             sb.AppendLine(L.F("report.diag.isa", ItePwmController.MaxLockMs));
             sb.AppendLine(L.F("report.diag.stalls", StallWatch.Count, StallWatch.CountWhileControlled, StallWatch.MaxMs));
+            sb.AppendLine(L.F("report.diag.cpuTemp", Core.Sensors.CpuTempSource, Core.Sensors.WmiSlowCount));
+            sb.AppendLine(L.F("report.diag.msr", s.CpuMsr > 0 ? s.CpuMsr.ToString() : "–",
+                Core.Sensors.MaxCpuMsr > 0 ? Core.Sensors.MaxCpuMsr.ToString() : "–",
+                Core.Sensors.MaxMsrGap != int.MinValue ? Core.Sensors.MaxMsrGap.ToString() : "–",
+                FanEngine.MsrEmergencyC(s)));
             string stale = (t.RpmStale[0] ? "CPU " : "") + (t.RpmStale[1] ? L.T("chart.legend.front") + " " : "") + (t.RpmStale[2] ? L.T("chart.legend.rear") : "");
             sb.AppendLine(L.F("report.diag.repairs", t.RegisterRepairs, stale.Length > 0 ? stale : L.T("scan.none")));
             sb.AppendLine(Row("report.diag.limits") + L.F("report.diag.limitsValue",
@@ -772,8 +840,13 @@ namespace BaronFan
             sb.AppendLine(Row("report.diag.light") + (Core.Settings.Lighting == null ? L.T("report.diag.lightUnchanged") : Json.Serialize(Core.Settings.Lighting).Replace(Environment.NewLine, " ")));
             if (Core.Wmi.Available)
             {
-                sb.AppendLine(L.T("report.diag.firmwareLight"));
-                sb.Append(Core.Wmi.DescribeLighting());
+                // Während der Lüftersteuerung keine zusätzlichen Firmware-Aufrufe (15 WMI-Aufrufe, hier im UI-Thread)
+                if (Core.Fans.HardwareReady && Core.Fans.Chip.AnyTouched) sb.AppendLine(L.T("report.diag.firmwareLightPaused"));
+                else
+                {
+                    sb.AppendLine(L.T("report.diag.firmwareLight"));
+                    sb.Append(Core.Wmi.DescribeLighting());
+                }
             }
             sb.AppendLine(L.T("report.diag.log"));
             string[] recent = Log.GetRecent();

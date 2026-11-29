@@ -332,12 +332,29 @@ namespace BaronFan
         public int R1, R2, R3;
     }
 
-    /// <summary>Live-Verlauf: Temperaturen (links, °C) und Drehzahlen (rechts, U/min).</summary>
+    /// <summary>
+    /// Live-Verlauf: Temperaturen (links, °C) und Drehzahlen (rechts, U/min). Auf der Monitor-Seite lässt sich jede Kurve
+    /// über die Legende ein- und ausblenden (mindestens eine bleibt sichtbar); beide Achsen passen sich den sichtbaren
+    /// Kurven im gezeigten Zeitraum an.
+    /// </summary>
     public class LiveChart : Control
     {
+        /// <summary>Puffer: 15 Minuten bei 2 Messwerten pro Sekunde (längster wählbarer Zeitraum).</summary>
+        public const int BufferSamples = 15 * 120;
+        /// <summary>Kennungen der sechs Monitor-Kurven (für AppSettings.ChartHidden): CPU, GPU, System, CPU-Lüfter, Front, Heck.</summary>
+        public static readonly string[] SeriesIds = new string[] { "cpu", "gpu", "sys", "cpufan", "front", "rear" };
+
         private readonly List<ChartSample> _data = new List<ChartSample>();
-        private int _capacity = 360;
-        private int _minutes = 3;
+        private int _capacity = 600;
+        private int _minutes = 5;
+        private readonly bool[] _hidden = new bool[6];
+        private readonly List<KeyValuePair<Rectangle, int>> _legendHits = new List<KeyValuePair<Rectangle, int>>();
+        /// <summary>Nur GPU-Temperatur und GPU-Lüfter zeichnen (GPU-Seite); sonst die sechs Monitor-Kurven.</summary>
+        public bool GpuOnly;
+        /// <summary>Legende anklickbar (Kurven ein-/ausblenden). Nur Monitor-Seite.</summary>
+        public bool Selectable;
+        /// <summary>Eine Kurve wurde über die Legende ein- oder ausgeblendet (Hidden speichern).</summary>
+        public event EventHandler SeriesChanged;
 
         public LiveChart()
         {
@@ -351,8 +368,29 @@ namespace BaronFan
             get { return _minutes; }
             set
             {
-                _minutes = Math.Max(1, value);
-                _capacity = _minutes * 120; // der Puffer (10 min) bleibt erhalten, nur der Anzeigeausschnitt ändert sich
+                _minutes = Math.Max(1, Math.Min(BufferSamples / 120, value));
+                _capacity = _minutes * 120; // der Puffer (15 min) bleibt erhalten, nur der Anzeigeausschnitt ändert sich
+                Invalidate();
+            }
+        }
+
+        /// <summary>Ausgeblendete Kurven als Liste von Kennungen („sys,rear“); leer = alle sichtbar.</summary>
+        public string Hidden
+        {
+            get
+            {
+                List<string> l = new List<string>();
+                for (int i = 0; i < _hidden.Length; i++) if (_hidden[i]) l.Add(SeriesIds[i]);
+                return string.Join(",", l.ToArray());
+            }
+            set
+            {
+                string[] parts = (value ?? "").Split(',');
+                for (int i = 0; i < _hidden.Length; i++)
+                    _hidden[i] = Array.IndexOf(parts, SeriesIds[i]) >= 0;
+                bool any = false;
+                foreach (bool h in _hidden) if (!h) any = true;
+                if (!any) for (int i = 0; i < _hidden.Length; i++) _hidden[i] = false; // nie alles ausblenden
                 Invalidate();
             }
         }
@@ -360,9 +398,68 @@ namespace BaronFan
         public void Add(ChartSample s)
         {
             _data.Add(s);
-            // Puffer für 10 Minuten behalten, damit ein Umschalten des Zeitraums nicht leer beginnt
-            while (_data.Count > 1200) _data.RemoveAt(0);
+            // Puffer für 15 Minuten behalten, damit ein Umschalten des Zeitraums nicht leer beginnt
+            while (_data.Count > BufferSamples) _data.RemoveAt(0);
             if (Visible) Invalidate();
+        }
+
+        private delegate int Selector(ChartSample s);
+
+        private sealed class SeriesSpec
+        {
+            public int Index;      // Index in _hidden bzw. -1 (nicht abschaltbar)
+            public Color Color;
+            public string Label;
+            public float Width;
+            public bool Temp;      // linke Achse (°C), sonst rechte Achse (U/min)
+            public int Z;          // Zeichenreihenfolge (größer = weiter oben)
+            public Selector Sel;
+        }
+
+        private static SeriesSpec Spec(int index, Color c, string label, float width, bool temp, int z, Selector sel)
+        {
+            SeriesSpec s = new SeriesSpec();
+            s.Index = index; s.Color = c; s.Label = label; s.Width = width; s.Temp = temp; s.Z = z; s.Sel = sel;
+            return s;
+        }
+
+        /// <summary>Kurven in Legenden-Reihenfolge.</summary>
+        private List<SeriesSpec> Specs()
+        {
+            List<SeriesSpec> l = new List<SeriesSpec>();
+            if (GpuOnly)
+            {
+                // GPU-Seite: nur GPU-Temperatur (Gpu) und Drehzahl des GPU-Lüfters (R1)
+                l.Add(Spec(-1, Theme.GpuColor, "GPU °C", 2.2f, true, 2, delegate(ChartSample s) { return s.Gpu; }));
+                l.Add(Spec(-1, Theme.Live, L.T("chart.legend.gpuFan"), 1.6f, false, 1, delegate(ChartSample s) { return s.R1; }));
+                return l;
+            }
+            l.Add(Spec(0, Theme.CpuColor, "CPU °C", 2.2f, true, 6, delegate(ChartSample s) { return s.Cpu; }));
+            l.Add(Spec(1, Theme.GpuColor, "GPU °C", 2f, true, 5, delegate(ChartSample s) { return s.Gpu; }));
+            l.Add(Spec(2, Theme.SysColor, L.T("chart.legend.system"), 1.4f, true, 1, delegate(ChartSample s) { return s.Sys; }));
+            l.Add(Spec(3, Theme.FanColors[0], L.T("chart.legend.cpuFan"), 1.6f, false, 2, delegate(ChartSample s) { return s.R1; }));
+            l.Add(Spec(4, Theme.FanColors[1], L.T("chart.legend.front"), 1.6f, false, 3, delegate(ChartSample s) { return s.R2; }));
+            l.Add(Spec(5, Theme.FanColors[2], L.T("chart.legend.rear"), 1.6f, false, 4, delegate(ChartSample s) { return s.R3; }));
+            return l;
+        }
+
+        private bool IsShown(SeriesSpec s) { return s.Index < 0 || !_hidden[s.Index]; }
+
+        /// <summary>Achsenbereich °C: Teilung in 5-°C-Schritten, mindestens 10 °C je Abschnitt (40 °C Spanne), damit
+        /// einzelne Grad Messrauschen nicht als große Zacken erscheinen; 4 Abschnitte.</summary>
+        private static void TempRange(int min, int max, out int lo, out int step)
+        {
+            if (max <= 0) { lo = 20; step = 20; return; }
+            lo = Math.Max(0, (int)Math.Floor((min - 5) / 10.0) * 10);
+            int hi = (int)Math.Ceiling((max + 5) / 10.0) * 10;
+            step = Math.Max(10, (int)Math.Ceiling((hi - lo) / 4.0 / 5.0) * 5);
+        }
+
+        /// <summary>Achsenbereich U/min: 0 bis Höchstwert + 15 %, Teilung in 250er-Schritten, 4 Abschnitte.</summary>
+        private static int RpmStep(int max)
+        {
+            if (max <= 0) return 750;
+            return Math.Max(250, (int)Math.Ceiling(max * 1.15 / 4.0 / 250.0) * 250);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -373,6 +470,28 @@ namespace BaronFan
             int left = Theme.S(44), right = Width - Theme.S(54), top = Theme.S(34), bottom = Height - Theme.S(26);
             if (right - left < 40 || bottom - top < 40) return;
 
+            List<SeriesSpec> specs = Specs();
+            int count = Math.Min(_data.Count, _capacity);
+            int start = _data.Count - count;
+
+            // Wertebereiche der sichtbaren Kurven im gezeigten Zeitraum
+            bool anyTemp = false, anyRpm = false;
+            int tMin = int.MaxValue, tMax = -1, rMax = -1;
+            foreach (SeriesSpec s in specs)
+            {
+                if (!IsShown(s)) continue;
+                if (s.Temp) anyTemp = true; else anyRpm = true;
+                for (int i = start; i < _data.Count; i++)
+                {
+                    int v = s.Sel(_data[i]);
+                    if (s.Temp) { if (v > 0) { tMin = Math.Min(tMin, v); tMax = Math.Max(tMax, v); } }
+                    else if (v >= 0) rMax = Math.Max(rMax, v);
+                }
+            }
+            int tLo, tStep;
+            TempRange(tMin, tMax, out tLo, out tStep);
+            int rStep = RpmStep(rMax);
+
             using (SolidBrush plot = new SolidBrush(Color.FromArgb(10, 11, 15))) g.FillRectangle(plot, left, top, right - left, bottom - top);
             using (Pen frame = new Pen(Theme.Border)) g.DrawRectangle(frame, left, top, right - left, bottom - top);
             using (Pen grid = new Pen(Color.FromArgb(30, 33, 41)) { DashStyle = DashStyle.Dot })
@@ -382,8 +501,8 @@ namespace BaronFan
                 {
                     int y = bottom - i * (bottom - top) / 4;
                     g.DrawLine(grid, left, y, right, y);
-                    g.DrawString((20 + i * 20) + " °C", Font, axis, Theme.S(4), y - Theme.S(7));
-                    g.DrawString((i * 750).ToString(CultureInfo.CurrentCulture), Font, axis, right + Theme.S(6), y - Theme.S(7));
+                    if (anyTemp) g.DrawString((tLo + i * tStep) + " °C", Font, axis, Theme.S(4), y - Theme.S(7));
+                    if (anyRpm) g.DrawString((i * rStep).ToString(CultureInfo.CurrentCulture), Font, axis, right + Theme.S(6), y - Theme.S(7));
                 }
                 g.DrawString("−" + _minutes + " min", Font, axis, left, bottom + Theme.S(6));
                 string nowText = L.T("chart.now");
@@ -391,36 +510,67 @@ namespace BaronFan
                 g.DrawString(nowText, Font, axis, right - nowSz.Width, bottom + Theme.S(6));
             }
 
+            // Legende (auf der Monitor-Seite anklickbar)
+            _legendHits.Clear();
             int lx = left;
-            lx = Legend(g, lx, Theme.CpuColor, "CPU °C");
-            lx = Legend(g, lx, Theme.GpuColor, "GPU °C");
-            lx = Legend(g, lx, Theme.SysColor, L.T("chart.legend.system"));
-            lx = Legend(g, lx, Theme.FanColors[0], L.T("chart.legend.cpuFan"));
-            lx = Legend(g, lx, Theme.FanColors[1], L.T("chart.legend.front"));
-            Legend(g, lx, Theme.FanColors[2], L.T("chart.legend.rear"));
+            foreach (SeriesSpec s in specs) lx = Legend(g, lx, s, IsShown(s));
 
-            int count = Math.Min(_data.Count, _capacity);
             if (count < 2) return;
-            int start = _data.Count - count;
-            Series(g, left, right, top, bottom, start, count, Theme.SysColor, 1.4f, 20, 100, delegate(ChartSample s) { return s.Sys; });
-            Series(g, left, right, top, bottom, start, count, Theme.FanColors[0], 1.6f, 0, 3000, delegate(ChartSample s) { return s.R1; });
-            Series(g, left, right, top, bottom, start, count, Theme.FanColors[1], 1.6f, 0, 3000, delegate(ChartSample s) { return s.R2; });
-            Series(g, left, right, top, bottom, start, count, Theme.FanColors[2], 1.6f, 0, 3000, delegate(ChartSample s) { return s.R3; });
-            Series(g, left, right, top, bottom, start, count, Theme.GpuColor, 2f, 20, 100, delegate(ChartSample s) { return s.Gpu; });
-            Series(g, left, right, top, bottom, start, count, Theme.CpuColor, 2.2f, 20, 100, delegate(ChartSample s) { return s.Cpu; });
+            List<SeriesSpec> order = new List<SeriesSpec>(specs);
+            order.Sort(delegate(SeriesSpec a, SeriesSpec b) { return a.Z.CompareTo(b.Z); });
+            foreach (SeriesSpec s in order)
+            {
+                if (!IsShown(s)) continue;
+                if (s.Temp) Series(g, left, right, top, bottom, start, count, s.Color, s.Width, true, tLo, tLo + 4 * tStep, s.Sel);
+                else Series(g, left, right, top, bottom, start, count, s.Color, s.Width, false, 0, 4 * rStep, s.Sel);
+            }
         }
 
-        private int Legend(Graphics g, int x, Color c, string text)
+        private int Legend(Graphics g, int x, SeriesSpec s, bool shown)
         {
             int y = Theme.S(12);
-            using (SolidBrush b = new SolidBrush(c)) g.FillRectangle(b, x, y + Theme.S(5), Theme.S(14), Theme.S(3));
-            Theme.DrawCaps(g, text, Theme.Caption, Theme.Muted, x + Theme.S(19), y);
-            return x + Theme.S(19) + (int)Theme.MeasureCaps(g, text, Theme.Caption).Width + Theme.S(18);
+            int w = Theme.S(19) + (int)Theme.MeasureCaps(g, s.Label, Theme.Caption).Width;
+            if (shown)
+                using (SolidBrush b = new SolidBrush(s.Color)) g.FillRectangle(b, x, y + Theme.S(5), Theme.S(14), Theme.S(3));
+            else
+                using (Pen p = new Pen(Color.FromArgb(110, s.Color))) g.DrawRectangle(p, x, y + Theme.S(4), Theme.S(14), Theme.S(4));
+            Theme.DrawCaps(g, s.Label, Theme.Caption, shown ? Theme.Muted : Color.FromArgb(62, 67, 78), x + Theme.S(19), y);
+            if (s.Index >= 0) _legendHits.Add(new KeyValuePair<Rectangle, int>(new Rectangle(x - Theme.S(4), 0, w + Theme.S(8), Theme.S(32)), s.Index));
+            return x + w + Theme.S(18);
         }
 
-        private delegate int Selector(ChartSample s);
+        private int LegendAt(Point p)
+        {
+            if (!Selectable) return -1;
+            foreach (KeyValuePair<Rectangle, int> kv in _legendHits) if (kv.Key.Contains(p)) return kv.Value;
+            return -1;
+        }
 
-        private void Series(Graphics g, int left, int right, int top, int bottom, int start, int count, Color c, float width, int min, int max, Selector sel)
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            Cursor c = LegendAt(e.Location) >= 0 ? Cursors.Hand : Cursors.Default;
+            if (Cursor != c) Cursor = c;
+        }
+
+        protected override void OnMouseClick(MouseEventArgs e)
+        {
+            base.OnMouseClick(e);
+            int idx = e.Button == MouseButtons.Left ? LegendAt(e.Location) : -1;
+            if (idx < 0) return;
+            if (!_hidden[idx])
+            {
+                int shown = 0;
+                foreach (bool h in _hidden) if (!h) shown++;
+                if (shown <= 1) return; // mindestens eine Kurve bleibt sichtbar
+            }
+            _hidden[idx] = !_hidden[idx];
+            Invalidate();
+            EventHandler h2 = SeriesChanged;
+            if (h2 != null) h2(this, EventArgs.Empty);
+        }
+
+        private void Series(Graphics g, int left, int right, int top, int bottom, int start, int count, Color c, float width, bool temp, int min, int max, Selector sel)
         {
             List<PointF> pts = new List<PointF>();
             double step = (double)(right - left) / (_capacity - 1);
@@ -428,7 +578,7 @@ namespace BaronFan
             for (int i = 0; i < count; i++)
             {
                 int v = sel(_data[start + i]);
-                if (v < 0 || (min > 0 && v <= 0)) // Temperaturen: 0 = kein Sensorwert, nicht als Linie am Boden zeichnen
+                if (v < 0 || (temp && v <= 0)) // Temperaturen: 0 = kein Sensorwert, nicht als Linie am Boden zeichnen
                 {
                     Flush(g, pts, c, width);
                     continue;
@@ -446,6 +596,161 @@ namespace BaronFan
                 using (Pen p = new Pen(c, Theme.Sf(width))) { p.LineJoin = LineJoin.Round; g.DrawLines(p, pts.ToArray()); }
             }
             pts.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Inhalt der Live-Karte in der Seitenleiste: CPU und GPU mit Temperatur und der Drehzahl ihres Lüfters (dezent, rechts
+    /// ausgerichtet), darunter groß die beiden Gehäuselüfter. Lange Zahlen werden nie abgeschnitten: passt eine Zeile nicht,
+    /// fällt zuerst die Einheit weg.
+    /// </summary>
+    public class LiveSummary : Control
+    {
+        private string _cpuTemp = "–", _cpuFan = "", _gpuTemp = "–", _gpuFan = "";
+        private string _front = "–", _rear = "–";
+        private string _frontCap = "", _rearCap = "";
+        private string _unit = "";
+        private bool _frontWarn, _rearWarn;
+
+        public LiveSummary()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+        }
+
+        /// <summary>Temperaturen als Text („48 °C“ oder „–“), Lüfter als Zahl ohne Einheit („1020“, „30 %“ oder „“ = nichts zeigen).</summary>
+        public void Set(string cpuTemp, string cpuFan, string gpuTemp, string gpuFan, string frontCap, string front, bool frontWarn,
+                        string rearCap, string rear, bool rearWarn, string unit)
+        {
+            if (cpuTemp == _cpuTemp && cpuFan == _cpuFan && gpuTemp == _gpuTemp && gpuFan == _gpuFan && front == _front && rear == _rear &&
+                frontCap == _frontCap && rearCap == _rearCap && unit == _unit && frontWarn == _frontWarn && rearWarn == _rearWarn) return;
+            _cpuTemp = cpuTemp; _cpuFan = cpuFan; _gpuTemp = gpuTemp; _gpuFan = gpuFan;
+            _frontCap = frontCap; _front = front; _frontWarn = frontWarn;
+            _rearCap = rearCap; _rear = rear; _rearWarn = rearWarn;
+            _unit = unit;
+            Invalidate();
+        }
+
+        private static Size Measure(Graphics g, string s, Font f)
+        {
+            return string.IsNullOrEmpty(s) ? Size.Empty : TextRenderer.MeasureText(g, s, f, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+        }
+
+        private static void Draw(Graphics g, string s, Font f, Color c, int x, int y)
+        {
+            TextRenderer.DrawText(g, s, f, new Point(x, y), c, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+        }
+
+        /// <summary>Zeile „CPU  48 °C ··· [Lüfter] 1020 U/min“.</summary>
+        private void Row(Graphics g, int y, int h, string label, Color color, string temp, string fan)
+        {
+            int w = Width;
+            Size lab = Measure(g, label, Theme.DisplayBold);
+            Size tmp = Measure(g, temp, Theme.H2);
+            int baseY = y + (h - tmp.Height) / 2;
+            Draw(g, label, Theme.DisplayBold, color, 0, y + (h - lab.Height) / 2 + Theme.S(1));
+            int tx = Math.Max(lab.Width + Theme.S(8), Theme.S(36));
+            Draw(g, temp, Theme.H2, color, tx, baseY);
+            if (string.IsNullOrEmpty(fan)) return;
+
+            // rechts: kleines Lüftersymbol + Drehzahl (dezent); Einheit nur, wenn genug Platz ist
+            int icon = Theme.S(11), gap = Theme.S(4);
+            int free = w - (tx + tmp.Width + Theme.S(8));
+            Size num = Measure(g, fan, Theme.Small);
+            Size unit = Measure(g, _unit, Theme.Tiny);
+            bool withUnit = _unit.Length > 0 && fan.IndexOf('%') < 0 && icon + gap + num.Width + Theme.S(3) + unit.Width <= free;
+            bool withIcon = icon + gap + num.Width <= free;
+            int right = w;
+            int ny = y + (h - num.Height) / 2 + Theme.S(1);
+            if (withUnit)
+            {
+                Draw(g, _unit, Theme.Tiny, Theme.Faint, right - unit.Width, ny + (num.Height - unit.Height));
+                right -= unit.Width + Theme.S(3);
+            }
+            Draw(g, fan, Theme.Small, Theme.Muted, right - num.Width, ny);
+            right -= num.Width;
+            if (withIcon)
+                Glyphs.Draw(g, GlyphKind.Fan, new RectangleF(right - gap - icon, y + (h - icon) / 2f + Theme.S(1), icon, icon), Theme.Faint);
+        }
+
+        private void Big(Graphics g, int x, int y, int w, string cap, string value, bool warn)
+        {
+            Theme.DrawCaps(g, cap, Theme.Caption, Theme.Faint, x, y);
+            int vy = y + Theme.S(14);
+            Size v = Measure(g, value, Theme.H2);
+            Draw(g, value, Theme.H2, warn ? Theme.Warn : Theme.Live, x, vy);
+            Size u = Measure(g, _unit, Theme.Tiny);
+            if (value != "–" && _unit.Length > 0 && v.Width + Theme.S(3) + u.Width <= w)
+                Draw(g, _unit, Theme.Tiny, Theme.Faint, x + v.Width + Theme.S(3), vy + v.Height - u.Height);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : Theme.Surface);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int rowH = Theme.S(20);
+            Row(g, 0, rowH, "CPU", Theme.CpuColor, _cpuTemp, _cpuFan);
+            Row(g, rowH + Theme.S(1), rowH, "GPU", Theme.GpuColor, _gpuTemp, _gpuFan);
+            int sy = rowH * 2 + Theme.S(5);
+            using (Pen p = new Pen(Theme.Border)) g.DrawLine(p, 0, sy, Width, sy);
+            int col = (Width - Theme.S(8)) / 2;
+            Big(g, 0, sy + Theme.S(5), col, _frontCap, _front, _frontWarn);
+            Big(g, col + Theme.S(8), sy + Theme.S(5), Width - col - Theme.S(8), _rearCap, _rear, _rearWarn);
+        }
+    }
+
+    /// <summary>Kompakte Übersicht „Farbmarke · Name … Wert“ in Spalten (statt großer Kacheln), z. B. auf der GPU-Seite.</summary>
+    public class InfoGrid : Control
+    {
+        private readonly List<Color> _colors = new List<Color>();
+        private readonly List<string> _keys = new List<string>(), _values = new List<string>();
+        public int Columns = 2;
+
+        public InfoGrid()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+        }
+
+        public static int RowHeight { get { return Theme.S(28); } }
+
+        public int PreferredHeightFor(int count)
+        {
+            return ((count + Columns - 1) / Math.Max(1, Columns)) * RowHeight;
+        }
+
+        public void Add(Color c, string key)
+        {
+            _colors.Add(c);
+            _keys.Add(key);
+            _values.Add("–");
+        }
+
+        public int Count { get { return _keys.Count; } }
+
+        public void SetValue(int i, string value)
+        {
+            if (i < 0 || i >= _values.Count || _values[i] == value) return;
+            _values[i] = value;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.Clear(Parent != null ? Parent.BackColor : Theme.Surface);
+            int cols = Math.Max(1, Columns), rh = RowHeight, gap = Theme.S(14);
+            int colW = (Width - gap * (cols - 1)) / cols;
+            TextFormatFlags f = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
+            for (int i = 0; i < _keys.Count; i++)
+            {
+                int x = (i % cols) * (colW + gap), y = (i / cols) * rh;
+                using (Pen sep = new Pen(Theme.Border)) g.DrawLine(sep, x, y + rh - 1, x + colW, y + rh - 1);
+                using (SolidBrush b = new SolidBrush(_colors[i])) g.FillRectangle(b, x, y + rh / 2 - Theme.S(6), Theme.S(3), Theme.S(12));
+                Size v = TextRenderer.MeasureText(g, _values[i], Theme.DisplayBold, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                int vw = Math.Min(v.Width, colW / 2);
+                TextRenderer.DrawText(g, _values[i], Theme.DisplayBold, new Rectangle(x + colW - vw, y, vw, rh), Theme.Text, f | TextFormatFlags.Right);
+                TextRenderer.DrawText(g, _keys[i], Theme.Small, new Rectangle(x + Theme.S(10), y, Math.Max(0, colW - vw - Theme.S(18)), rh), Theme.Muted, f);
+            }
         }
     }
 

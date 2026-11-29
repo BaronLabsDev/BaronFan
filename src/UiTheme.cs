@@ -1724,6 +1724,14 @@ namespace BaronFan
         /// </summary>
         public static int Message(IWin32Window owner, string title, string text, MessageBoxIcon icon, params string[] buttons)
         {
+            bool dummy;
+            return Message(owner, title, text, icon, null, out dummy, buttons);
+        }
+
+        /// <summary>Wie Message, optional mit einem Kontrollkästchen unter dem Text (z. B. „Nicht mehr fragen“).</summary>
+        public static int Message(IWin32Window owner, string title, string text, MessageBoxIcon icon, string checkText, out bool isChecked, params string[] buttons)
+        {
+            isChecked = false;
             if (buttons == null || buttons.Length == 0) buttons = new string[] { L.T("common.ok") };
             using (Form f = new Form())
             {
@@ -1765,10 +1773,19 @@ namespace BaronFan
                     btns.Add(b);
                     f.Controls.Add(b);
                 }
+                CheckBox check = null;
+                if (!string.IsNullOrEmpty(checkText))
+                {
+                    check = Theme.Check(checkText, false);
+                    check.BackColor = Theme.Surface;
+                    check.ForeColor = Theme.Muted;
+                    check.Location = new Point(pad, l.Bottom + Theme.S(16));
+                    f.Controls.Add(check);
+                }
                 int bw = 0;
                 foreach (Button b in btns) bw += b.Width + Theme.S(8);
                 int w = Math.Max(Math.Max(l.Width, Theme.S(280)) + pad * 2, bw + pad * 2 - Theme.S(8));
-                int y = l.Bottom + Theme.S(22);
+                int y = (check != null ? check.Bottom : l.Bottom) + Theme.S(22);
                 int x = w - pad;
                 for (int i = btns.Count - 1; i >= 0; i--)
                 {
@@ -1781,6 +1798,7 @@ namespace BaronFan
                 f.AcceptButton = btns[0];
                 f.Shown += delegate { btns[0].Focus(); };
                 if (owner != null) f.ShowDialog(owner); else f.ShowDialog();
+                isChecked = check != null && check.Checked;
                 return result;
             }
         }
@@ -1788,6 +1806,14 @@ namespace BaronFan
         public static bool YesNo(IWin32Window owner, string title, string text, MessageBoxIcon icon)
         {
             return Message(owner, title, text, icon, L.T("common.yesBtn"), L.T("common.noBtn")) == 0;
+        }
+
+        /// <summary>Ja/Nein mit Kontrollkästchen; isChecked zählt nur, wenn mit „Ja“ bestätigt wurde.</summary>
+        public static bool YesNo(IWin32Window owner, string title, string text, MessageBoxIcon icon, string checkText, out bool isChecked)
+        {
+            bool yes = Message(owner, title, text, icon, checkText, out isChecked, L.T("common.yesBtn"), L.T("common.noBtn")) == 0;
+            if (!yes) isChecked = false;
+            return yes;
         }
 
         public static bool OkCancel(IWin32Window owner, string title, string text, MessageBoxIcon icon)

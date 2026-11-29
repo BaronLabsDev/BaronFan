@@ -47,6 +47,7 @@ namespace BaronFan
             _sub1.Location = new Point(Theme.S(134), Theme.S(102));
             _sub2 = Theme.Label("", Theme.Small, Theme.Muted);
             _sub2.Location = new Point(Theme.S(134), Theme.S(122));
+            tips.SetToolTip(_sub2, L.T("fans.curveLine.tip"));
             _state = Theme.Label("", Theme.Small, Theme.Ok);
             _state.Location = new Point(Theme.S(134), Theme.S(144));
 
@@ -270,7 +271,17 @@ namespace BaronFan
             _sub1.Text = L.F("fans.target", t.TargetPercent[i], t.MaxPercent[i]) + (t.MaxLearned[i] ? " " + L.T("fans.lowered") : "");
             _sub1.ForeColor = t.MaxLearned[i] ? Theme.Warn : Theme.Muted;
             string src = _cfg == null ? "" : (_cfg.Source == TempSource.Cpu ? "CPU" : _cfg.Source == TempSource.Gpu ? "GPU" : "max(CPU, GPU)");
-            _sub2.Text = L.F("fans.sourceLine", src, t.EffectiveTemp[i] > 0 ? t.EffectiveTemp[i] + " °C" : "–");
+            string eff = t.EffectiveTemp[i] > 0 ? t.EffectiveTemp[i] + " °C" : "–";
+            if (t.Modes[i] == FanMode.Curve)
+            {
+                // Kurve: rechnet mit dem (geglätteten) Mainboard-Wert – daneben die aktuelle Kerntemperatur, damit klar ist,
+                // warum die Zahl von der Live-Anzeige abweicht (nur beim CPU-Sensor, sonst würde die Zeile zu lang)
+                string line = L.F("fans.curveLine", src, eff);
+                int core = t.Sensors.CpuCoreNow;
+                if (_cfg != null && _cfg.Source == TempSource.Cpu && core > 0) line += L.F("fans.coreSuffix", core);
+                _sub2.Text = line;
+            }
+            else _sub2.Text = L.F("fans.sourceLine", src, eff);
 
             if (t.Suspended) { _state.Text = L.T("fans.state.standby"); _state.ForeColor = Theme.Muted; }
             else if (t.SafetyActive) { _state.Text = L.T("fans.state.emergency"); _state.ForeColor = Theme.Danger; }

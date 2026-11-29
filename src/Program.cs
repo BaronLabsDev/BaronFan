@@ -10,9 +10,9 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("BaronLabs")]
 [assembly: AssemblyProduct("BaronFan")]
 [assembly: AssemblyCopyright("© 2026 BaronLabs · GPL-3.0")]
-[assembly: AssemblyVersion("1.1.2.0")]
-[assembly: AssemblyFileVersion("1.1.2.0")]
-[assembly: AssemblyInformationalVersion("1.1.2")]
+[assembly: AssemblyVersion("1.1.3.0")]
+[assembly: AssemblyFileVersion("1.1.3.0")]
+[assembly: AssemblyInformationalVersion("1.1.3")]
 
 namespace BaronFan
 {
@@ -130,13 +130,38 @@ namespace BaronFan
             working = UpdatedWorkingProfile(working);
             Settings.WorkingFanProfile = working;
             Fans.ApplyProfile(working);
-            Fans.Start();
             if (!preview)
             {
+                // Freeze-Fix PO3-630 (Log 1.1.2): Acer-WMI-Abfragen (Firmware-Aufruf/SMI) hingen bei aktiver Lüftersteuerung
+                // gelegentlich 2,6 s und mit ihnen das ganze System. Deshalb während der Lüftersteuerung KEINE Firmware-Abfragen:
+                //  * CPU-Temperatur direkt aus der CPU (MSR),
+                //  * Systemtemperatur und 4. Lüfter vom Lüfterchip – die Register werden hier, VOR der Übernahme, per Abgleich
+                //    mit den Firmware-Werten bestimmt (ohne Lüftersteuerung liefen diese Abfragen ohne Hänger).
                 FanEngine fe = Fans;
+                string msrErr;
+                CpuMsrTemp msr = CpuMsrTemp.TryCreate(out msrErr);
+                if (msr != null) Sensors.UseCpuMsr(msr);
+                else Log.Info("CPU-Temperatur aus der CPU (MSR) nicht verfügbar: " + msrErr + " – Quelle bleibt Acer-WMI.");
+                // Ohne Acer-WMI gibt es keine Firmware-Werte, die pausiert werden könnten (sonst Anzeige „pausiert“)
+                if (!Wmi.Available) Sensors.FirmwareHasSysTemp = Sensors.FirmwareHasFan4 = false;
+                if (fe.HardwareReady && Wmi.Available)
+                {
+                    try
+                    {
+                        ChipSensorMap map = ChipSensorMap.Learn(Wmi, fe.Chip, msr);
+                        if (map.CpuTempReg >= 0) Sensors.ChipCpuTemp = () => map.ReadCpuTemp(fe.Chip);
+                        if (map.SysTempReg >= 0) Sensors.ChipSysTemp = () => map.ReadSysTemp(fe.Chip);
+                        if (map.Fan4Index >= 0) Sensors.ChipFan4 = () => map.ReadFan4(fe.Chip);
+                        Sensors.FirmwareHasSysTemp = map.FirmwareSys;
+                        Sensors.FirmwareHasFan4 = map.FirmwareFan4;
+                    }
+                    catch (Exception ex) { Log.Warn("Sensorabgleich fehlgeschlagen: " + ex.Message); }
+                }
                 StallWatch.FansControlled = () => fe.HardwareReady && fe.Chip.AnyTouched;
-                StallWatch.Start(); // protokolliert Systemhänger (Freeze-Meldungen zuordnen)
+                Sensors.ChipInUse = StallWatch.FansControlled;
             }
+            Fans.Start();
+            if (!preview) StallWatch.Start(); // protokolliert Systemhänger (Freeze-Meldungen zuordnen)
 
             Lighting = new LightingService(Wmi);
             Lighting.ReadOnly = preview;
@@ -188,10 +213,21 @@ namespace BaronFan
             Fans.QuietSmoothingSeconds = Settings.QuietSmoothingSeconds;
             Fans.QuietDeadBandPercent = Settings.QuietDeadBandPercent;
             Fans.QuietHoldSeconds = Settings.QuietHoldSeconds;
+            if (GpuFan != null)
+            {
+                // „Ruhige Regelung“ gilt auch für die GPU-Kennlinie (nur Glättung des Sollwerts)
+                GpuFan.QuietSmoothingSeconds = Settings.QuietSmoothingSeconds;
+                GpuFan.QuietDeadBandPercent = Settings.QuietDeadBandPercent;
+                GpuFan.QuietHoldSeconds = Settings.QuietHoldSeconds;
+                GpuFan.QuietMode = Settings.QuietMode;
+            }
         }
 
         public void SaveSettings()
         {
+            // Vorschau (--render-ui) verändert Einstellungen nur für die Screenshots (z. B. GPU-Opt-in, Modus) – nie speichern,
+            // sonst übernähme die echte App sie beim nächsten Start, falls die Vorschau ohne --datadir lief.
+            if (Preview || Settings == null) return;
             Settings.Save();
         }
 
@@ -219,6 +255,7 @@ namespace BaronFan
             {
                 Interlocked.Increment(ref _powerGeneration);
                 if (GpuFan != null) GpuFan.Suspend(); // vor dem Ruhezustand an die Treiber-Automatik
+                CompatScanner.AbortFanTest(false, 1000); // laufender Lüftertest: sofort zurückgeben (Windows wartet nur ~2 s)
                 Fans.Suspend();
             }
             else if (e.Mode == PowerModes.Resume)
@@ -233,6 +270,7 @@ namespace BaronFan
             try { SaveSettings(); } catch { }
             Interlocked.Increment(ref _powerGeneration);
             if (GpuFan != null) GpuFan.Suspend();
+            CompatScanner.AbortFanTest(false, 3000);
             Fans.Suspend();
             // Läuft das Programm nach 60 s noch, wurde das Abmelden abgebrochen -> Steuerung fortsetzen
             ResumeLater(60000, false, "Abmelden/Herunterfahren wurde abgebrochen – Lüftersteuerung läuft weiter.");
@@ -246,9 +284,12 @@ namespace BaronFan
                 SystemEvents.SessionEnding -= OnSessionEnding;
             }
             if (Lighting != null) Lighting.Dispose();
+            // Sensor-Thread zuerst anhalten: Er liest seit 1.1.3 auch Register des Lüfterchips (CPU-/Systemtemperatur) und
+            // soll nicht mehr zugreifen, während der Chip (PawnIO, ISA-Sperre) freigegeben wird. Die Lüfter sind zu diesem
+            // Zeitpunkt bereits über Fans.Shutdown an das BIOS zurückgegeben.
+            if (Sensors != null) Sensors.Dispose();
             if (Fans != null) Fans.Dispose();
             if (GpuFan != null) GpuFan.Dispose(); // Treiber-Automatik, bevor NVML entladen wird
-            if (Sensors != null) Sensors.Dispose();
             if (Gpu != null) Gpu.Dispose();
             if (Wmi != null) Wmi.Dispose();
         }
@@ -354,6 +395,7 @@ namespace BaronFan
                 Log.Error("Schwerer Fehler: " + e.ExceptionObject);
                 // Regelschleife anhalten, damit sie nach der Rückgabe nicht wieder manuelle Werte schreibt
                 if (core.GpuFan != null) core.GpuFan.EmergencyRestore();
+                try { CompatScanner.AbortFanTest(true, 2000); } catch { }
                 if (core.Fans != null) core.Fans.Shutdown(false);
             };
             Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e)
@@ -382,6 +424,7 @@ namespace BaronFan
             finally
             {
                 try { core.SaveSettings(); } catch { }
+                try { CompatScanner.AbortFanTest(true, 3000); } catch { } // nach normalem Beenden schon erledigt (sofort zurück)
                 if (core.GpuFan != null) core.GpuFan.Shutdown();
                 if (core.Fans != null) core.Fans.Shutdown(false);
                 core.Dispose();

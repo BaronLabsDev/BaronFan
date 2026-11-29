@@ -17,7 +17,8 @@ namespace BaronFan
 
     /// <summary>
     /// Prozessweite Sperre für alles, was (direkt oder über ACPI) den Lüfterchip anspricht: unsere Port-Zugriffe und
-    /// unsere Acer-WMI-Sensorabfragen. Merkt sich außerdem, was gerade läuft – für die Hänger-Diagnose (StallWatch).
+    /// alle unsere Acer-WMI-Aufrufe (Sensoren und Licht – jeder ist ein Firmware-/SMI-Aufruf). Reihenfolge immer
+    /// erst die WMI-Sperre, dann HwGate, dann die ISA-Sperre. Merkt sich außerdem, was gerade läuft – für die Hänger-Diagnose.
     /// </summary>
     public static class HwGate
     {
@@ -26,10 +27,12 @@ namespace BaronFan
         private static int _holderTick;
         private static volatile bool _wmiActive;
         private static int _wmiTick;
+        private static volatile string _wmiWhat;
 
         internal static void Enter(string caller) { _holderTick = Environment.TickCount; _holder = caller; }
         internal static void Leave() { _holder = null; }
-        public static void WmiBegin() { _wmiTick = Environment.TickCount; _wmiActive = true; }
+        /// <summary>Ein Acer-WMI-Aufruf (Sensor oder Licht) beginnt – Methodenname für die Hänger-Logzeile.</summary>
+        public static void WmiBegin(string method) { _wmiTick = Environment.TickCount; _wmiWhat = method; _wmiActive = true; }
         public static void WmiEnd() { _wmiActive = false; }
 
         /// <summary>Was in diesem Moment läuft (für das Log), z. B. „Chipzugriff (Tick) seit 1840 ms“.</summary>
@@ -39,7 +42,7 @@ namespace BaronFan
             List<string> parts = new List<string>();
             string h = _holder;
             if (h != null) parts.Add("Chipzugriff (" + (h.Length > 0 ? h : "?") + ") seit " + (now - _holderTick) + " ms");
-            if (_wmiActive) parts.Add("WMI-Sensorabfrage seit " + (now - _wmiTick) + " ms");
+            if (_wmiActive) parts.Add("Acer-WMI-Aufruf " + (_wmiWhat ?? "?") + " seit " + (now - _wmiTick) + " ms");
             return parts.Count == 0 ? "kein Hardwarezugriff von BaronFan aktiv" : string.Join(", ", parts.ToArray());
         }
     }
@@ -85,7 +88,10 @@ namespace BaronFan
                 int after = Environment.TickCount;
                 int gap = after - before - 100;
                 if (gap < ThresholdMs || gap > 120000) continue;         // > 2 min: Standby/Ruhezustand
-                if (after - _lastPowerTick < 60000) continue;            // kurz nach Standby/Abmelden
+                // Standby/Abmelden während oder bis 60 s vor dieser Lücke: kein Hänger. Die Tick-Zählung läuft im Standby
+                // weiter – ein Standby von 60–120 s wurde früher als „Systemhänger“ gezählt (Suspend-Zeitpunkt lag dann
+                // mehr als 60 s vor dem Aufwachen).
+                if (after - _lastPowerTick < gap + 100 + 60000) continue;
                 Record(gap);
             }
         }
@@ -193,10 +199,12 @@ namespace BaronFan
         public ushort BaseAddress { get; private set; }
         public string LibraryPath { get; private set; }
 
+        private const string RecoveryPrefix = "IteOriginalRegisters_";
+
         /// <param name="recoverySlot">Name des Sicherungseintrags (z. B. "main" oder "selftest").</param>
         public ItePwmController(string recoverySlot)
         {
-            _recoveryValue = "IteOriginalRegisters_" + recoverySlot;
+            _recoveryValue = RecoveryPrefix + recoverySlot;
         }
 
         public static string FindLibrary()
@@ -277,6 +285,23 @@ namespace BaronFan
                 int vendor = Get(0x58);
                 if (vendor != 0x90)
                     throw new InvalidOperationException(L.F("io.err.vendor", vendor.ToString("X2", CultureInfo.InvariantCulture)));
+
+                // Abgebrochener Lüftertest/Selbsttest (eigene Sicherung „scan“/„selftest“): beim normalen Start mit auswerten,
+                // sonst bliebe ein Lüfter bis zum nächsten „Gerät prüfen“ auf dem Testwert. Es werden nur die dort gesicherten
+                // Originalwerte über die normale Rückgabe zurückgeschrieben (dieselben Register, dieselben Untergrenzen).
+                if (_recoveryValue == RecoveryPrefix + "main")
+                {
+                    foreach (string other in new string[] { "scan", "selftest" })
+                    {
+                        string name = RecoveryPrefix + other;
+                        if (!LoadRecovery(name)) continue;
+                        Log.Warn("Gesicherte Originalregister eines abgebrochenen Tests („" + other + "“) gefunden – werden zurückgeschrieben.");
+                        for (int i = 0; i < 3; i++) _touched[i] = true;
+                        RestoreAllUnlocked();
+                        DeleteRecovery(name);
+                        _originalsCaptured = false;
+                    }
+                }
 
                 // Nach einem Absturz: die gesicherten echten Originalwerte zurückschreiben.
                 if (LoadRecovery())
@@ -398,10 +423,16 @@ namespace BaronFan
         /// </summary>
         public int ReadRpmUnlocked(int fan)
         {
-            int prev = ReadTachCount(fan);
+            return ReadTachRpmUnlocked(TachLo[fan], TachHi[fan]);
+        }
+
+        /// <summary>Wie ReadRpmUnlocked, aber für ein beliebiges Tacho-Registerpaar (z. B. Lüfter 4–6: 0x80/0x81, 0x82/0x83, 0x4C/0x4D).</summary>
+        public int ReadTachRpmUnlocked(byte lo, byte hi)
+        {
+            int prev = ReadTachCount(lo, hi);
             for (int k = 0; k < 4; k++)
             {
-                int cnt = ReadTachCount(fan);
+                int cnt = ReadTachCount(lo, hi);
                 if (Math.Abs(cnt - prev) <= Math.Max(2, prev * 3 / 100))
                 {
                     if (cnt > 0 && cnt < 0xFFFF) return 1350000 / (cnt * 2);
@@ -412,14 +443,30 @@ namespace BaronFan
             return -1;
         }
 
-        private int ReadTachCount(int fan)
+        private int ReadTachCount(byte loReg, byte hiReg)
         {
-            int lo = Get(TachLo[fan]);
-            int hi = Get(TachHi[fan]);
+            int lo = Get(loReg);
+            int hi = Get(hiReg);
             return (hi << 8) | lo;
         }
 
+        /// <summary>Einzelnes Register lesen (nur für die Zuordnung beim Start; ab 0x0C – 0x00–0x0B enthalten Status-Bits).</summary>
+        public int ReadRegUnlocked(byte reg)
+        {
+            if (reg < 0x0C) throw new ArgumentOutOfRangeException("reg");
+            return Get(reg);
+        }
+
+        /// <summary>Temperatureingang (°C, 0x29–0x2E), zweimal gelesen; -1 = unplausibel oder uneinig.</summary>
+        public int ReadTempUnlocked(byte reg)
+        {
+            int a = Get(reg), b = Get(reg);
+            if (Math.Abs(a - b) > 1 || a <= 0 || a >= 125) return -1;
+            return b;
+        }
+
         public int ReadDutyUnlocked(int fan) { return Get(DutyRegs[fan]); }
+
 
         public bool IsAutoUnlocked(int fan) { return (Get(CtrlRegs[fan]) & 0x80) != 0; }
 
@@ -716,22 +763,25 @@ namespace BaronFan
             }
         }
 
-        private string ReadRecoveryValue()
+        private static string ReadRecoveryValue(string name)
         {
             using (RegistryKey k = Registry.LocalMachine.OpenSubKey(RecoveryKey, false))
             {
-                return k == null ? null : k.GetValue(_recoveryValue) as string;
+                return k == null ? null : k.GetValue(name) as string;
             }
         }
 
-        private bool LoadRecovery()
+        private bool LoadRecovery() { return LoadRecovery(_recoveryValue); }
+
+        /// <summary>Lädt eine Sicherung (eigene oder – nur beim normalen Start – die eines abgebrochenen Tests).</summary>
+        private bool LoadRecovery(string name)
         {
             try
             {
-                string raw = ReadRecoveryValue();
+                string raw = ReadRecoveryValue(name);
                 if (string.IsNullOrEmpty(raw)) return false;
                 Dictionary<string, object> d = Json.Deserialize<Dictionary<string, object>>(raw);
-                if (d == null || !d.ContainsKey("orig13") || !d.ContainsKey("base")) { DeleteRecovery(); return false; }
+                if (d == null || !d.ContainsKey("orig13") || !d.ContainsKey("base")) { DeleteRecovery(name); return false; }
                 _orig13 = Convert.ToByte(d["orig13"], CultureInfo.InvariantCulture);
                 _origCtrl[0] = Convert.ToByte(d["c0"], CultureInfo.InvariantCulture);
                 _origCtrl[1] = Convert.ToByte(d["c1"], CultureInfo.InvariantCulture);
@@ -742,7 +792,7 @@ namespace BaronFan
                 if (Convert.ToInt32(d["base"], CultureInfo.InvariantCulture) != BaseAddress)
                 {
                     Log.Warn("Gesicherte Register gehören zu einer anderen Basisadresse – ignoriert.");
-                    DeleteRecovery();
+                    DeleteRecovery(name);
                     return false;
                 }
                 _originalsCaptured = true;
@@ -751,22 +801,24 @@ namespace BaronFan
             catch (Exception ex)
             {
                 Log.Warn("Gesicherte Register unlesbar: " + ex.Message);
-                DeleteRecovery();
+                DeleteRecovery(name);
                 return false;
             }
         }
 
-        private void DeleteRecovery()
+        private void DeleteRecovery() { DeleteRecovery(_recoveryValue); }
+
+        private void DeleteRecovery(string name)
         {
             try
             {
                 using (RegistryKey k = Registry.LocalMachine.OpenSubKey(RecoveryKey, true))
                 {
-                    if (k != null) k.DeleteValue(_recoveryValue, false);
+                    if (k != null) k.DeleteValue(name, false);
                 }
             }
             catch { }
-            _recoveryStored = false;
+            if (name == _recoveryValue) _recoveryStored = false;
         }
 
         public void Dispose()

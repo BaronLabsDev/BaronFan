@@ -12,73 +12,21 @@ namespace BaronFan
     {
         private static double Frac(double v) { return v - Math.Floor(v); }
 
-        private static double Hash(double v)
-        {
-            double s = Math.Sin(v * 12.9898) * 43758.5453;
-            return s - Math.Floor(s);
-        }
-
         /// <summary>Farben für n LEDs einer Zone. zonePos (0..1) = Position im Gehäuse für die Welle.</summary>
         public static Color[] Render(ZoneEffect fx, double t, int n, double zonePos, bool global)
         {
+            // Ruhige Darstellung statt eigener Animation: Den Takt der Firmware kennt BaronFan nicht (er lässt sich nur
+            // per WMI-Abfrage ermitteln, die während der Lüftersteuerung unterbleibt). Eine eigene Animation lief deshalb
+            // sichtbar asynchron zum echten Gehäuse. Gezeigt werden Farbe und Helligkeit; den Effekt zeigt die Kachel.
             Color[] res = new Color[n];
             double bright = Math.Max(0.08, fx.Brightness / 100.0);
-            double f = 0.12 + fx.Speed * 0.09; // Zyklen pro Sekunde
             Color baseColor = fx.GetColor();
-            if (fx.RandomColor && global)
-            {
-                double cycle = Math.Floor(t * f);
-                baseColor = ColorUtil.FromHsv(Frac(cycle * 0.618034), 1, 1);
-            }
-
+            bool multi = fx.Effect == LightEffect.Rainbow || (fx.RandomColor && global && EffectInfo.Get(fx.Effect).AllowsRandom);
             for (int i = 0; i < n; i++)
             {
-                double k;
-                switch (fx.Effect)
-                {
-                    case LightEffect.Off:
-                        res[i] = Color.Black;
-                        continue;
-                    case LightEffect.Breathing:
-                        k = 0.5 - 0.5 * Math.Cos(2 * Math.PI * t * f * 0.8);
-                        res[i] = ColorUtil.Scale(baseColor, k * bright);
-                        break;
-                    case LightEffect.Heartbeat:
-                        {
-                            double ph = Frac(t * f * 0.7);
-                            double a = Math.Exp(-Math.Pow((ph - 0.08) / 0.045, 2));
-                            double b = Math.Exp(-Math.Pow((ph - 0.26) / 0.05, 2)) * 0.8;
-                            k = Math.Min(1, a + b);
-                            res[i] = ColorUtil.Scale(baseColor, (0.06 + 0.94 * k) * bright);
-                        }
-                        break;
-                    case LightEffect.Twinkling:
-                        {
-                            double slot = Math.Floor(t * f * 2.2 + Hash(i + zonePos * 31) * 7);
-                            double h = Hash(i * 7.31 + slot * 1.37 + zonePos * 3.1);
-                            double ph = Frac(t * f * 2.2 + Hash(i + zonePos * 31) * 7);
-                            k = h > 0.62 ? Math.Sin(ph * Math.PI) : 0.05;
-                            Color c = baseColor;
-                            if (fx.RandomColor && global) c = ColorUtil.FromHsv(Hash(i * 3.3 + slot), 1, 1);
-                            res[i] = ColorUtil.Scale(c, k * bright);
-                        }
-                        break;
-                    case LightEffect.Rainbow:
-                        res[i] = ColorUtil.FromHsv(Frac((double)i / n + t * f * 0.35 + zonePos * 0.25), 1, bright);
-                        break;
-                    case LightEffect.Wave:
-                        {
-                            double ph = Frac(t * f * 0.45 - zonePos * 0.6 - (double)i / n * 0.25);
-                            k = 0.5 + 0.5 * Math.Sin(ph * 2 * Math.PI);
-                            Color c = baseColor;
-                            if (fx.RandomColor && global) c = ColorUtil.FromHsv(Frac(t * 0.05 + zonePos * 0.3), 1, 1);
-                            res[i] = ColorUtil.Scale(c, (0.1 + 0.9 * k) * bright);
-                        }
-                        break;
-                    default:
-                        res[i] = ColorUtil.Scale(baseColor, bright);
-                        break;
-                }
+                if (fx.Effect == LightEffect.Off) res[i] = Color.Black;
+                else if (multi) res[i] = ColorUtil.FromHsv(Frac((double)i / Math.Max(1, n) * 0.6 + zonePos * 0.5), 1, multi && fx.Effect != LightEffect.Rainbow ? 1 : bright);
+                else res[i] = ColorUtil.Scale(baseColor, bright);
             }
             return res;
         }
@@ -152,6 +100,14 @@ namespace BaronFan
                 _rear = new RectangleF(x, y1, hSmall * RearAspect, hSmall);
                 _front = new RectangleF(x + total - hSmall * FrontAspect, y1, hSmall * FrontAspect, hSmall);
             }
+        }
+
+        /// <summary>Höhe, die die Darstellung in einer Reihe bei dieser Breite braucht (ohne Leerraum darüber/darunter).</summary>
+        public static int PreferredHeightFor(int width)
+        {
+            float gap = Theme.Sf(18), label = Theme.Sf(24), pad = Theme.Sf(8);
+            float hRow = (width - pad * 2 - gap * 2) / (FrontAspect + SideAspect + RearAspect);
+            return (int)Math.Ceiling(hRow + label + pad * 2);
         }
 
         private RectangleF ViewRect(CaseView v)

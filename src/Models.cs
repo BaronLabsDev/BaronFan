@@ -315,11 +315,15 @@ namespace BaronFan
 
         private static readonly EffectInfo[] All = new EffectInfo[] { Static, Breathing, Heartbeat, Twinkling, Rainbow, Wave, Risen, Stack, Extend, Meteorite, Magic, Off };
 
-        // Am PO3-655 per Sichttest geprüft (26.11.2026): Statisch, Pulsieren, Herzschlag funktionieren sauber.
-        // Funkeln wirkt auf dieser Hardware nur wie Flackern, Regenbogen reagiert gar nicht -> beim PO3 nicht angeboten.
-        private static readonly EffectInfo[] GlobalPO3 = new EffectInfo[] { Static, Breathing, Heartbeat, Wave, Off };
+        // Auswahl nach PredatorSense v4.2 für PO3-Modelle (Bi.GlobalPO3Effects / Bi.AreaPO3Effects), am PO3-655 per
+        // Sichttest geprüft (29.11.2026, Tempo 1): Regenbogen funktioniert; Funkeln schaltet die Lüfter nur an/aus
+        // (kein Funkeln) -> beim PO3 nicht angeboten. Welle braucht dort Zufallsfarben (einfarbig = nur Pulsieren).
+        private static readonly EffectInfo[] GlobalPO3 = new EffectInfo[] { Static, Breathing, Heartbeat, Rainbow, Wave, Off };
         private static readonly EffectInfo[] GlobalFull = new EffectInfo[] { Static, Breathing, Heartbeat, Twinkling, Rainbow, Wave, Off };
-        private static readonly EffectInfo[] AreaPO3 = new EffectInfo[] { Static, Breathing, Heartbeat, Off };
+        private static readonly EffectInfo[] AreaPO3 = new EffectInfo[] { Static, Breathing, Rainbow, Heartbeat, Off };
+
+        /// <summary>PO3: „Welle“ läuft immer mit Zufallsfarben – einfarbig sieht sie dort genau wie „Pulsieren“ aus.</summary>
+        public static bool WaveAlwaysRandom { get { return IsPO3; } }
         private static readonly EffectInfo[] AreaPO5 = new EffectInfo[] { Static, Breathing, Risen, Twinkling, Rainbow, Heartbeat, Stack, Extend, Meteorite, Magic, Off };
         private static readonly EffectInfo[] AreaOther = new EffectInfo[] { Static, Breathing, Twinkling, Rainbow, Heartbeat, Off };
 
@@ -385,13 +389,17 @@ namespace BaronFan
         /// <summary>0 = links, 1 = rechts (nur für Effekte mit Richtung, z. B. „Stapel“).</summary>
         public int Direction { get; set; }
 
+        /// <summary>Langsamster Wert (1–9, höher = schneller – wie der Regler in PredatorSense). Effekte beginnen damit.</summary>
+        public const int SlowSpeed = 1;
+        public const int SlowDuration = 1;
+
         public ZoneEffect()
         {
             Effect = LightEffect.Static;
             Color = "#00AEC7";
             Brightness = 100;
-            Speed = 3;
-            Duration = 3;
+            Speed = SlowSpeed;
+            Duration = SlowDuration;
             Direction = 1;
         }
 
@@ -420,6 +428,15 @@ namespace BaronFan
         {
             Color c;
             return ColorUtil.TryParseHex(Color, out c) ? c : System.Drawing.Color.FromArgb(0, 174, 199);
+        }
+
+        /// <summary>Farbe, wie sie an die Firmware geht: Grundfarbe × Helligkeit (1–100 %). Die Firmware wertet ihr
+        /// eigenes Helligkeits-Byte nicht aus, die Farbe dagegen immer.</summary>
+        public System.Drawing.Color OutputColor()
+        {
+            System.Drawing.Color c = GetColor();
+            double k = Math.Max(1, Math.Min(100, Brightness)) / 100.0;
+            return System.Drawing.Color.FromArgb((int)Math.Round(c.R * k), (int)Math.Round(c.G * k), (int)Math.Round(c.B * k));
         }
 
         public static ZoneEffect Make(LightEffect e, string color, int brightness, int speed, int duration, bool random)
@@ -465,6 +482,7 @@ namespace BaronFan
             if (Global == null) Global = new ZoneEffect();
             Global.Normalize();
             if (!EffectInfo.IsGlobalEffect(Global.Effect)) Global.Effect = EffectInfo.ZoneEffectForGlobal(Global.Effect);
+            if (Global.Effect == LightEffect.Wave && EffectInfo.WaveAlwaysRandom) Global.RandomColor = true;
             if (Zones == null) Zones = new List<ZoneEffect>();
             while (Zones.Count < LightZones.Count) Zones.Add(Global.Clone());
             while (Zones.Count > LightZones.Count) Zones.RemoveAt(Zones.Count - 1);
@@ -490,46 +508,75 @@ namespace BaronFan
             return GlobalMode ? Global : Zones[zoneIndex];
         }
 
+        /// <summary>
+        /// Mitgelieferte Lichtprofile. Seit 29.11.2026 langsam (Tempo/Dauer 1 – so hatte der Nutzer Herzschlag und
+        /// Pulsieren in PredatorSense eingestellt; Tempo 3–4 wirkte zu hektisch, die Welle mit Zufallsfarben wie eine
+        /// Discokugel – mit Tempo 1 wechselt die Farbe nur noch etwa alle 9 s).
+        /// </summary>
         public static List<LightingConfig> Defaults()
         {
+            return BuildDefaults(ZoneEffect.SlowSpeed, ZoneEffect.SlowDuration);
+        }
+
+        /// <summary>Die Standardprofile bis 29.11.2026 (Tempo/Dauer 3–4) – nur zum Erkennen unveränderter alter
+        /// Profildateien, die dann durch die neuen ersetzt werden.</summary>
+        public static List<LightingConfig> LegacyDefaults()
+        {
+            return BuildDefaults(-1, -1);
+        }
+
+        /// <summary>speed/duration -1 = die alten Einzelwerte je Profil.</summary>
+        private static List<LightingConfig> BuildDefaults(int speed, int duration)
+        {
+            bool legacy = speed < 0;
+            int s3 = legacy ? 3 : speed, d3 = legacy ? 3 : duration;
             List<LightingConfig> list = new List<LightingConfig>();
 
             LightingConfig a = new LightingConfig();
             a.Name = "Cyan (Werkseinstellung)";
-            a.Global = ZoneEffect.Make(LightEffect.Static, "#00AEC7", 100, 3, 3, false);
+            a.Global = ZoneEffect.Make(LightEffect.Static, "#00AEC7", 100, s3, d3, false);
             list.Add(a);
 
             LightingConfig b = new LightingConfig();
             b.Name = "Herzschlag Blau";
-            b.Global = ZoneEffect.Make(LightEffect.Heartbeat, "#0050FF", 100, 4, 4, false);
+            b.Global = ZoneEffect.Make(LightEffect.Heartbeat, "#0050FF", 100, legacy ? 4 : speed, legacy ? 4 : duration, false);
             list.Add(b);
 
             LightingConfig c = new LightingConfig();
             c.Name = "Welle (Zufallsfarben)";
-            c.Global = ZoneEffect.Make(LightEffect.Wave, "#00AEC7", 100, 4, 3, true);
+            c.Global = ZoneEffect.Make(LightEffect.Wave, "#00AEC7", 100, legacy ? 4 : speed, d3, true);
             list.Add(c);
 
             LightingConfig d = new LightingConfig();
             d.Name = "Pulsierend Rot";
-            d.Global = ZoneEffect.Make(LightEffect.Breathing, "#FF0000", 100, 3, 3, false);
+            d.Global = ZoneEffect.Make(LightEffect.Breathing, "#FF0000", 100, s3, d3, false);
             list.Add(d);
 
             // Zweifarbig: alle Zonen Cyan, die letzte Zone (beim PO3 die Lichtleiste) pulsierend Lila
             LightingConfig e = new LightingConfig();
             e.Name = "Zweifarbig Cyan + Lila";
             e.GlobalMode = false;
-            e.Global = ZoneEffect.Make(LightEffect.Static, "#00AEC7", 100, 3, 3, false);
+            e.Global = ZoneEffect.Make(LightEffect.Static, "#00AEC7", 100, s3, d3, false);
             e.Zones = new List<ZoneEffect>();
             for (int z = 0; z < LightZones.Count; z++)
             {
                 e.Zones.Add(z == LightZones.Count - 1
-                    ? ZoneEffect.Make(LightEffect.Breathing, "#A000FF", 100, 3, 3, false)
-                    : ZoneEffect.Make(LightEffect.Static, "#00AEC7", 100, 3, 3, false));
+                    ? ZoneEffect.Make(LightEffect.Breathing, "#A000FF", 100, s3, d3, false)
+                    : ZoneEffect.Make(LightEffect.Static, "#00AEC7", 100, s3, d3, false));
             }
             list.Add(e);
 
             foreach (LightingConfig cfg in list) cfg.Normalize();
             return list;
+        }
+
+        /// <summary>Gleiche Wirkung (Modus, An/Aus, globaler Effekt und alle Zonen) – der Name zählt nicht.</summary>
+        public bool SameEffectAs(LightingConfig o)
+        {
+            if (o == null || GlobalMode != o.GlobalMode || LightsOff != o.LightsOff || !Global.SameAs(o.Global)) return false;
+            if (Zones.Count != o.Zones.Count) return false;
+            for (int i = 0; i < Zones.Count; i++) if (!Zones[i].SameAs(o.Zones[i])) return false;
+            return true;
         }
     }
 
@@ -555,6 +602,9 @@ namespace BaronFan
         public List<string> RecentColors { get; set; }
         public int LastPage { get; set; }
         public int ChartMinutes { get; set; }
+        /// <summary>Im Monitor-Verlauf ausgeblendete Kurven (Kennungen aus LiveChart.SeriesIds, z. B. „sys,r2“).
+        /// Fehlt das Feld (ältere Einstellungsdatei) oder ist es leer, sind alle Kurven sichtbar.</summary>
+        public string ChartHidden { get; set; }
         /// <summary>Lüftersteuerung auf Modellen erlauben, die nicht auf echter Hardware geprüft wurden (nur ITE 0x8637).</summary>
         public bool AllowExperimentalFanControl { get; set; }
         /// <summary>Höchstgrenze je Lüfter in % (Hardware-Eigenschaft, gilt für alle Profile). Standard 98 % (= Register 250/255).</summary>
@@ -588,6 +638,8 @@ namespace BaronFan
         public FanConfig GpuFan { get; set; }
         /// <summary>Experimentelle GPU-Lüftersteuerung eingeschaltet (Standard aus: der Treiber regelt, BaronFan liest nur).</summary>
         public bool GpuFanExperimental { get; set; }
+        /// <summary>Rückfrage beim Einschalten der experimentellen GPU-Lüftersteuerung nicht mehr zeigen (Standard: fragen).</summary>
+        public bool GpuOptInDontAsk { get; set; }
         /// <summary>Oberflächensprache („de“/„en“); leer = Installer-Auswahl bzw. Windows-Sprache.</summary>
         public string Language { get; set; }
 
@@ -604,7 +656,8 @@ namespace BaronFan
             ApplyLightingOnStart = true;
             LightingStartDelaySeconds = 8;
             RecentColors = new List<string>();
-            ChartMinutes = 3;
+            ChartMinutes = 5;
+            ChartHidden = "";
             FanMaxPercent = new List<int>(new int[] { FanEngine.SafeDefaultMaxPercent, FanEngine.SafeDefaultMaxPercent, FanEngine.SafeDefaultMaxPercent });
             FanMeasuredMaxRpm = new List<int>(new int[] { -1, -1, -1 });
             CaseFanMaxRpm = 2500;
@@ -643,7 +696,11 @@ namespace BaronFan
             if (GpuFan == null) { GpuFan = new FanConfig(); GpuFan.Mode = FanMode.Auto; GpuFan.ManualPercent = 50; }
             GpuFan.Normalize(GpuFanController.MinManualPercent);
             if (LastPage < 0 || LastPage > 4) LastPage = 0;
-            if (ChartMinutes != 1 && ChartMinutes != 3 && ChartMinutes != 10) ChartMinutes = 3;
+            // Zeiträume seit 1.1.3: 1 / 5 / 15 min (vorher 1 / 3 / 10) – alte Werte umstellen, Unbekanntes -> 5
+            if (ChartMinutes == 3) ChartMinutes = 5;
+            else if (ChartMinutes == 10) ChartMinutes = 15;
+            if (ChartMinutes != 1 && ChartMinutes != 5 && ChartMinutes != 15) ChartMinutes = 5;
+            if (ChartHidden == null) ChartHidden = "";
         }
 
         public static AppSettings Load()
@@ -753,6 +810,35 @@ namespace BaronFan
                 return;
             }
             MigrateOldDefaults();
+            MigrateSlowDefaults();
+        }
+
+        /// <summary>
+        /// Seit 29.11.2026 sind die Standardprofile langsam (Tempo/Dauer 1). Profildateien, die noch exakt dem alten
+        /// Standard entsprechen, werden ersetzt; selbst angepasste Profile (auch mit gleichem Namen) bleiben unangetastet.
+        /// </summary>
+        private void MigrateSlowDefaults()
+        {
+            try
+            {
+                List<LightingConfig> now = LightingConfig.Defaults();
+                foreach (LightingConfig old in LightingConfig.LegacyDefaults())
+                {
+                    string p = PathFor(old.Name);
+                    if (!File.Exists(p)) continue;
+                    LightingConfig c = Json.Load<LightingConfig>(p);
+                    if (c == null) continue;
+                    c.Normalize();
+                    if (!c.SameEffectAs(old)) continue;
+                    foreach (LightingConfig d in now)
+                    {
+                        if (d.Name != old.Name || d.SameEffectAs(c)) continue;
+                        Json.Save(p, d);
+                        Log.Info("Lichtprofil „" + d.Name + "“ (unverändert) auf das neue langsame Standardtempo umgestellt.");
+                    }
+                }
+            }
+            catch (Exception ex) { Log.Warn("Profil-Migration (Tempo): " + ex.Message); }
         }
 
         /// <summary>
